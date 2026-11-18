@@ -158,8 +158,9 @@ export default function BlastRadiusPanel({
             <button
               type="button"
               onClick={() => onSelectNodeId(selectedNodeId)}
+              disabled={loading}
               title="Recalculate blast radius"
-              className="rounded-lg border border-[#1F293D] bg-[#0A0D14] p-2 text-slate-300 transition hover:border-cyan-500/60 hover:text-white"
+              className="rounded-lg border border-[#1F293D] bg-[#0A0D14] p-2 text-slate-300 transition hover:border-cyan-500/60 hover:text-white disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
@@ -276,7 +277,11 @@ export default function BlastRadiusPanel({
                 <div
                   className={`h-full transition-all duration-300 ${tier.barClass}`}
                   style={{
-                    width: `${Math.max(4, Math.min(100, report.riskScore0To100))}%`,
+                    width: `${
+                      report.riskScore0To100 === 0
+                        ? 0
+                        : Math.max(4, Math.min(100, report.riskScore0To100))
+                    }%`,
                   }}
                 />
               </div>
@@ -322,9 +327,9 @@ export default function BlastRadiusPanel({
                 </p>
               ) : (
                 <ul className="mt-1.5 space-y-1">
-                  {report.impactedEndpoints.map((ep) => (
+                  {report.impactedEndpoints.map((ep, idx) => (
                     <li
-                      key={ep}
+                      key={`${ep}-${idx}`}
                       className="flex items-center gap-2 rounded-lg border border-violet-500/25 bg-violet-950/15 px-3 py-1.5 font-mono text-xs text-violet-200"
                     >
                       <ArrowRight className="h-3 w-3 shrink-0 text-violet-400" />
@@ -347,9 +352,9 @@ export default function BlastRadiusPanel({
                 </p>
               ) : (
                 <ul className="mt-1.5 space-y-1">
-                  {report.impactedTsFiles.map((tsFile) => (
+                  {report.impactedTsFiles.map((tsFile, idx) => (
                     <li
-                      key={tsFile}
+                      key={`${tsFile}-${idx}`}
                       title={tsFile}
                       className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-950/15 px-3 py-1.5 font-mono text-xs text-amber-200"
                     >

@@ -13,17 +13,21 @@ export function getApiBaseUrl(): string {
 
 async function parseErrorMessage(res: Response): Promise<string> {
   try {
-    const contentType = res.headers.get("content-type") ?? "";
-    if (contentType.includes("application/json")) {
-      const data = (await res.json()) as Record<string, unknown>;
-      const msg = data.error ?? data.detail ?? data.title ?? data.message;
-      if (typeof msg === "string" && msg.length > 0) {
-        return msg;
+    const rawText = await res.text();
+    if (rawText.trim().length > 0) {
+      const contentType = res.headers.get("content-type") ?? "";
+      if (contentType.includes("application/json") || rawText.trim().startsWith("{")) {
+        try {
+          const data = JSON.parse(rawText) as Record<string, unknown>;
+          const msg = data.error ?? data.detail ?? data.title ?? data.message;
+          if (typeof msg === "string" && msg.length > 0) {
+            return msg;
+          }
+        } catch {
+          // Fall through to raw text
+        }
       }
-    }
-    const text = await res.text();
-    if (text.trim().length > 0) {
-      return text.trim().slice(0, 240);
+      return rawText.trim().slice(0, 240);
     }
   } catch {
     // Fall through to status text
@@ -55,9 +59,9 @@ export interface HealthResponse {
   statusText: string;
 }
 
-export async function checkHealth(): Promise<HealthResponse> {
+export async function checkHealth(signal?: AbortSignal): Promise<HealthResponse> {
   const url = `${getApiBaseUrl()}/health`;
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url, { cache: "no-store", signal });
   if (!res.ok) {
     return { ok: false, statusText: `HTTP ${res.status}` };
   }
@@ -75,32 +79,42 @@ export async function checkHealth(): Promise<HealthResponse> {
   }
 }
 
-export async function scanRepository(repoPath?: string): Promise<ScanReportDto> {
+export async function scanRepository(
+  repoPath?: string,
+  signal?: AbortSignal
+): Promise<ScanReportDto> {
   const trimmed = repoPath?.trim();
   return requestJson<ScanReportDto>("/api/v1/scan", {
     method: "POST",
+    signal,
     body: JSON.stringify(trimmed ? { repoPath: trimmed } : {}),
   });
 }
 
 export async function fetchBlastRadius(
   nodeId: string,
-  repoPath?: string
+  repoPath?: string,
+  signal?: AbortSignal
 ): Promise<BlastRadiusReport> {
   const trimmed = repoPath?.trim();
   return requestJson<BlastRadiusReport>("/api/v1/blast-radius", {
     method: "POST",
+    signal,
     body: JSON.stringify(
       trimmed ? { repoPath: trimmed, nodeId } : { nodeId }
     ),
   });
 }
 
-export async function searchWiretap(query?: string): Promise<WiretapCassetteDto[]> {
+export async function searchWiretap(
+  query?: string,
+  signal?: AbortSignal
+): Promise<WiretapCassetteDto[]> {
   const q = query?.trim() ?? "";
   const qs = q.length > 0 ? `?q=${encodeURIComponent(q)}` : "";
   return requestJson<WiretapCassetteDto[]>(`/api/v1/wiretap${qs}`, {
     method: "GET",
+    signal,
   });
 }
 
@@ -116,10 +130,12 @@ export interface RecordWiretapRequest {
 }
 
 export async function recordWiretap(
-  payload: RecordWiretapRequest = {}
+  payload: RecordWiretapRequest = {},
+  signal?: AbortSignal
 ): Promise<WiretapCassetteDto> {
   return requestJson<WiretapCassetteDto>("/api/v1/wiretap/record", {
     method: "POST",
+    signal,
     body: JSON.stringify(payload),
   });
 }
@@ -131,7 +147,8 @@ export interface ReplayWiretapRequest {
 }
 
 export async function replayWiretap(
-  payload: ReplayWiretapRequest
+  payload: ReplayWiretapRequest,
+  signal?: AbortSignal
 ): Promise<ReplayComparisonDto> {
   const body: ReplayWiretapRequest = {
     cassetteId: payload.cassetteId,
@@ -142,6 +159,7 @@ export async function replayWiretap(
   }
   return requestJson<ReplayComparisonDto>("/api/v1/wiretap/replay", {
     method: "POST",
+    signal,
     body: JSON.stringify(body),
   });
 }

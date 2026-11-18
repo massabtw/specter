@@ -69,7 +69,9 @@ public record CSharpPropertyInfo(
     string Name,
     string TypeName,
     bool IsNullable,
-    bool IsRequired);
+    bool IsRequired,
+    string? JsonName = null,
+    bool IsJsonIgnored = false);
 
 public record CSharpDtoInfo(
     string Name,

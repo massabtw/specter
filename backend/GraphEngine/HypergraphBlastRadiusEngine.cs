@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Text.RegularExpressions;
 using Specter.Daemon.Contracts;
 using Specter.Daemon.TsEngine;
@@ -74,6 +75,13 @@ public sealed class HypergraphBlastRadiusEngine
 
         // Locate SQL schema file locations for accurate FilePath/LineNumber on SQL nodes
         var sqlLocations = LocateSqlTables(repoPath);
+        var distinctSqlFiles = sqlLocations.Values
+            .Select(v => v.FilePath)
+            .Where(p => !string.IsNullOrEmpty(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(2)
+            .ToList();
+        var singleSqlFallbackPath = distinctSqlFiles.Count == 1 ? distinctSqlFiles[0] : string.Empty;
 
         // 1. SqlTable -> SqlColumn
         var columnsByTable = new Dictionary<string, List<SqlColumnSchema>>(StringComparer.OrdinalIgnoreCase);
@@ -91,13 +99,13 @@ public sealed class HypergraphBlastRadiusEngine
             }
             list.Add(col);
 
-            sqlLocations.TryGetValue(tableName, out var loc);
+            TryGetSqlLocation(sqlLocations, tableName, out var loc);
             var tableNodeId = $"sql:table:{tableName}";
             AddNode(new HypergraphNode(
                 Id: tableNodeId,
                 Label: tableName,
                 Layer: StackLayer.Sql,
-                FilePath: loc.FilePath ?? sqlLocations.Values.FirstOrDefault().FilePath ?? string.Empty,
+                FilePath: loc.FilePath ?? singleSqlFallbackPath,
                 LineNumber: loc.LineNumber > 0 ? loc.LineNumber : 1,
                 FragilityPageRank: 0,
                 DownstreamDependents: 0,
@@ -108,7 +116,7 @@ public sealed class HypergraphBlastRadiusEngine
                 Id: colNodeId,
                 Label: $"{tableName}.{col.ColumnName}",
                 Layer: StackLayer.Sql,
-                FilePath: loc.FilePath ?? sqlLocations.Values.FirstOrDefault().FilePath ?? string.Empty,
+                FilePath: loc.FilePath ?? singleSqlFallbackPath,
                 LineNumber: loc.LineNumber > 0 ? loc.LineNumber : 1,
                 FragilityPageRank: 0,
                 DownstreamDependents: 0,
@@ -224,7 +232,7 @@ public sealed class HypergraphBlastRadiusEngine
                 {
                     string? alias = null;
                     var colName = whereCol;
-                    var dot = whereCol.IndexOf('.');
+                    var dot = whereCol.LastIndexOf('.');
                     if (dot > 0 && dot < whereCol.Length - 1)
                     {
                         alias = whereCol[..dot];
@@ -251,11 +259,11 @@ public sealed class HypergraphBlastRadiusEngine
 
                 foreach (var rawTable in parsedSql.ReferencedTables)
                 {
-                    var tableName = canonicalTableNames.TryGetValue(rawTable, out var canon) ? canon : rawTable;
+                    var tableName = ResolveCanonicalTableName(rawTable, canonicalTableNames, columnsByTable) ?? rawTable;
                     var tableNodeId = $"sql:table:{tableName}";
                     if (!nodeMap.ContainsKey(tableNodeId))
                     {
-                        sqlLocations.TryGetValue(tableName, out var tLoc);
+                        TryGetSqlLocation(sqlLocations, tableName, out var tLoc);
                         AddNode(new HypergraphNode(
                             Id: tableNodeId,
                             Label: tableName,
@@ -284,7 +292,13 @@ public sealed class HypergraphBlastRadiusEngine
             var epNodeId = $"endpoint:{methodUpper}:{normRoute}";
             if (nodeMap.ContainsKey(epNodeId))
             {
-                epNodeId = $"{epNodeId}@{ep.LineNumber}";
+                var lineId = $"{epNodeId}@{ep.LineNumber}";
+                var suffix = 2;
+                while (nodeMap.ContainsKey(lineId))
+                {
+                    lineId = $"{epNodeId}@{ep.LineNumber}#{suffix++}";
+                }
+                epNodeId = lineId;
             }
 
             AddNode(new HypergraphNode(
@@ -343,7 +357,18 @@ public sealed class HypergraphBlastRadiusEngine
             var ifNodeId = $"ts:interface:{tsIf.Name}";
             if (nodeMap.ContainsKey(ifNodeId))
             {
-                ifNodeId = $"ts:interface:{Path.GetFileName(tsIf.FilePath)}:{tsIf.Name}";
+                var relPath = GetRelativePathOrName(repoPath, tsIf.FilePath);
+                ifNodeId = $"ts:interface:{relPath}:{tsIf.Name}";
+                if (nodeMap.ContainsKey(ifNodeId))
+                {
+                    var withLine = $"ts:interface:{relPath}:{tsIf.Name}:{tsIf.LineNumber}";
+                    var suffix = 2;
+                    while (nodeMap.ContainsKey(withLine))
+                    {
+                        withLine = $"ts:interface:{relPath}:{tsIf.Name}:{tsIf.LineNumber}#{suffix++}";
+                    }
+                    ifNodeId = withLine;
+                }
             }
 
             AddNode(new HypergraphNode(
@@ -372,8 +397,13 @@ public sealed class HypergraphBlastRadiusEngine
         {
             var callFileNodeId = EnsureTsFileNode(call.FilePath);
             var matchingEps = endpointNodes
-                .Where(e => CrossStackContractUnifier.RoutesMatch(call.NormalizedRoute, e.Endpoint.RouteTemplate))
+                .Where(e =>
+                    CrossStackContractUnifier.RoutesMatch(call.NormalizedRoute, e.Endpoint.RouteTemplate) &&
+                    (string.IsNullOrWhiteSpace(call.HttpMethod) ||
+                     string.IsNullOrWhiteSpace(e.Endpoint.HttpMethod) ||
+                     string.Equals(e.Endpoint.HttpMethod, call.HttpMethod, StringComparison.OrdinalIgnoreCase)))
                 .OrderByDescending(e => string.Equals(e.Endpoint.HttpMethod, call.HttpMethod, StringComparison.OrdinalIgnoreCase))
+                .ThenBy(e => e.NodeId, StringComparer.Ordinal)
                 .ToList();
 
             if (!string.IsNullOrWhiteSpace(call.ExpectedTsInterface) &&
@@ -439,7 +469,7 @@ public sealed class HypergraphBlastRadiusEngine
         }
 
         // 7. Tarjan SCC Cycle Detection -> emit SPC010_ARCHITECTURAL_CYCLE
-        var initialNodeList = nodeMap.Values.ToList();
+        var initialNodeList = nodeMap.Values.OrderBy(n => n.Id, StringComparer.Ordinal).ToList();
         var cycles = DetectCyclesTarjan(initialNodeList, edges);
 
         var allIssues = new List<DiagnosticIssue>(initialIssues);
@@ -515,6 +545,11 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var node in nodes)
         {
+            if (node is null || string.IsNullOrWhiteSpace(node.Id))
+            {
+                continue;
+            }
+
             if (knownIds.Add(node.Id))
             {
                 orderedIds.Add(node.Id);
@@ -523,6 +558,11 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var edge in edges)
         {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
             if (knownIds.Add(edge.SourceId))
             {
                 orderedIds.Add(edge.SourceId);
@@ -532,6 +572,8 @@ public sealed class HypergraphBlastRadiusEngine
                 orderedIds.Add(edge.TargetId);
             }
         }
+
+        orderedIds.Sort(StringComparer.Ordinal);
 
         var adj = new Dictionary<string, List<string>>(orderedIds.Count, StringComparer.Ordinal);
         var adjSets = new Dictionary<string, HashSet<string>>(orderedIds.Count, StringComparer.Ordinal);
@@ -543,10 +585,20 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var edge in edges)
         {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
             if (adjSets[edge.SourceId].Add(edge.TargetId))
             {
                 adj[edge.SourceId].Add(edge.TargetId);
             }
+        }
+
+        foreach (var list in adj.Values)
+        {
+            list.Sort(StringComparer.Ordinal);
         }
 
         var currentIndex = 0;
@@ -633,6 +685,7 @@ public sealed class HypergraphBlastRadiusEngine
             }
         }
 
+        cycles.Sort((a, b) => StringComparer.Ordinal.Compare(a[0], b[0]));
         return cycles;
     }
 
@@ -651,12 +704,21 @@ public sealed class HypergraphBlastRadiusEngine
     {
         ArgumentNullException.ThrowIfNull(nodes);
         ArgumentNullException.ThrowIfNull(edges);
+        if (!double.IsFinite(damping) || damping < 0.0 || damping > 1.0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(damping), damping, "Damping factor must be finite and within [0.0, 1.0].");
+        }
 
         var allIds = new List<string>();
         var idSet = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var node in nodes)
         {
+            if (node is null || string.IsNullOrWhiteSpace(node.Id))
+            {
+                continue;
+            }
+
             if (idSet.Add(node.Id))
             {
                 allIds.Add(node.Id);
@@ -665,6 +727,11 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var edge in edges)
         {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
             if (idSet.Add(edge.SourceId))
             {
                 allIds.Add(edge.SourceId);
@@ -703,6 +770,11 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var edge in edges)
         {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
             if (outEdgeSets[edge.SourceId].Add(edge.TargetId))
             {
                 outEdges[edge.SourceId].Add(edge.TargetId);
@@ -768,12 +840,19 @@ public sealed class HypergraphBlastRadiusEngine
         }
 
         var nodeMap = new Dictionary<string, HypergraphNode>(StringComparer.Ordinal);
+        var validNodes = new List<HypergraphNode>(nodes.Count);
         foreach (var node in nodes)
         {
+            if (node is null || string.IsNullOrWhiteSpace(node.Id))
+            {
+                continue;
+            }
+
+            validNodes.Add(node);
             nodeMap.TryAdd(node.Id, node);
         }
 
-        var resolvedId = ResolveTargetNodeId(targetNodeId, nodes);
+        var resolvedId = ResolveTargetNodeId(targetNodeId, validNodes);
         if (resolvedId is null)
         {
             return new BlastRadiusReport(targetNodeId, 0, [], [], [], []);
@@ -782,7 +861,7 @@ public sealed class HypergraphBlastRadiusEngine
         return ComputeBlastRadiusForSeedNodes(
             resolvedId,
             [resolvedId],
-            nodes,
+            validNodes,
             nodeMap,
             edges,
             cycles);
@@ -919,7 +998,14 @@ public sealed class HypergraphBlastRadiusEngine
         var seedErrorCount = seedNodeIds.Count(id => nodeMap.TryGetValue(id, out var n) && n.HasError);
         var impactedErrorCount = impactedNodes.Count(n => n.HasError);
         var maxSeedPr = seedNodeIds
-            .Select(id => nodeMap.TryGetValue(id, out var n) ? n.FragilityPageRank : 0.0)
+            .Select(id =>
+            {
+                if (!nodeMap.TryGetValue(id, out var n)) return 0.0;
+                if (double.IsNaN(n.FragilityPageRank)) return 0.0;
+                if (double.IsPositiveInfinity(n.FragilityPageRank)) return 1.0;
+                if (double.IsNegativeInfinity(n.FragilityPageRank)) return 0.0;
+                return Math.Max(0.0, n.FragilityPageRank);
+            })
             .DefaultIfEmpty(0.0)
             .Max();
 
@@ -933,7 +1019,8 @@ public sealed class HypergraphBlastRadiusEngine
         var prScore = maxSeedPr * 35.0;
 
         var rawRisk = ratioScore + breadthScore + endpointScore + tsScore + errorScore + cycleScore + prScore;
-        var riskScore = Math.Clamp((int)Math.Round(rawRisk), 0, 100);
+        var boundedRisk = double.IsFinite(rawRisk) ? Math.Clamp(rawRisk, 0.0, 100.0) : 100.0;
+        var riskScore = Math.Clamp((int)Math.Round(boundedRisk), 0, 100);
 
         return new BlastRadiusReport(
             TargetNodeId: reportTargetId,
@@ -981,6 +1068,11 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var edge in edges)
         {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
             if (!adj.TryGetValue(edge.SourceId, out var list))
             {
                 list = [];
@@ -1001,35 +1093,219 @@ public sealed class HypergraphBlastRadiusEngine
         IReadOnlyList<HypergraphNode> nodes,
         IReadOnlyList<HypergraphEdge> edges)
     {
-        var adj = BuildAdjacency(edges);
         var counts = new Dictionary<string, int>(nodes.Count, StringComparer.Ordinal);
+        if (nodes.Count == 0)
+        {
+            return counts;
+        }
+
+        // Index all vertices participating in nodes + edges so reachability counts match BFS exactly.
+        var idToIndex = new Dictionary<string, int>(nodes.Count, StringComparer.Ordinal);
+        var indexToId = new List<string>(nodes.Count);
 
         foreach (var node in nodes)
         {
-            var visited = new HashSet<string>(StringComparer.Ordinal) { node.Id };
-            var queue = new Queue<string>();
-            queue.Enqueue(node.Id);
-            var count = 0;
-
-            while (queue.Count > 0)
+            if (node is null || string.IsNullOrWhiteSpace(node.Id))
             {
-                var cur = queue.Dequeue();
-                if (!adj.TryGetValue(cur, out var neighbors))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                foreach (var next in neighbors)
+            if (idToIndex.TryAdd(node.Id, indexToId.Count))
+            {
+                indexToId.Add(node.Id);
+            }
+        }
+
+        foreach (var edge in edges)
+        {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
+            if (idToIndex.TryAdd(edge.SourceId, indexToId.Count))
+            {
+                indexToId.Add(edge.SourceId);
+            }
+            if (idToIndex.TryAdd(edge.TargetId, indexToId.Count))
+            {
+                indexToId.Add(edge.TargetId);
+            }
+        }
+
+        var totalVertices = indexToId.Count;
+        var adj = new List<int>[totalVertices];
+        for (var i = 0; i < totalVertices; i++)
+        {
+            adj[i] = [];
+        }
+
+        foreach (var edge in edges)
+        {
+            if (edge is null || string.IsNullOrWhiteSpace(edge.SourceId) || string.IsNullOrWhiteSpace(edge.TargetId))
+            {
+                continue;
+            }
+
+            var u = idToIndex[edge.SourceId];
+            var v = idToIndex[edge.TargetId];
+            adj[u].Add(v);
+        }
+
+        // Iterative Tarjan SCC condensation (pops SCCs in reverse topological order: sinks first).
+        var currentIndex = 0;
+        var indices = new int[totalVertices];
+        Array.Fill(indices, -1);
+        var lowlink = new int[totalVertices];
+        var onStack = new bool[totalVertices];
+        var sccStack = new Stack<int>();
+        var callStack = new Stack<(int Node, int NextIdx)>();
+
+        var sccOfVertex = new int[totalVertices];
+        var sccMembers = new List<List<int>>();
+
+        for (var start = 0; start < totalVertices; start++)
+        {
+            if (indices[start] != -1)
+            {
+                continue;
+            }
+
+            indices[start] = currentIndex;
+            lowlink[start] = currentIndex;
+            currentIndex++;
+            sccStack.Push(start);
+            onStack[start] = true;
+            callStack.Push((start, 0));
+
+            while (callStack.Count > 0)
+            {
+                var (u, nextIdx) = callStack.Pop();
+                var neighbors = adj[u];
+
+                if (nextIdx < neighbors.Count)
                 {
-                    if (visited.Add(next))
+                    callStack.Push((u, nextIdx + 1));
+                    var w = neighbors[nextIdx];
+                    if (indices[w] == -1)
                     {
-                        count++;
-                        queue.Enqueue(next);
+                        indices[w] = currentIndex;
+                        lowlink[w] = currentIndex;
+                        currentIndex++;
+                        sccStack.Push(w);
+                        onStack[w] = true;
+                        callStack.Push((w, 0));
+                    }
+                    else if (onStack[w] && indices[w] < lowlink[u])
+                    {
+                        lowlink[u] = indices[w];
+                    }
+                }
+                else
+                {
+                    if (callStack.Count > 0)
+                    {
+                        var parent = callStack.Peek().Node;
+                        if (lowlink[u] < lowlink[parent])
+                        {
+                            lowlink[parent] = lowlink[u];
+                        }
+                    }
+
+                    if (lowlink[u] == indices[u])
+                    {
+                        var sccId = sccMembers.Count;
+                        var members = new List<int>();
+                        while (true)
+                        {
+                            var w = sccStack.Pop();
+                            onStack[w] = false;
+                            sccOfVertex[w] = sccId;
+                            members.Add(w);
+                            if (w == u)
+                            {
+                                break;
+                            }
+                        }
+                        sccMembers.Add(members);
                     }
                 }
             }
+        }
 
-            counts[node.Id] = count;
+        var numSccs = sccMembers.Count;
+        var sccAdj = new List<int>[numSccs];
+        var seenSccEdge = new HashSet<int>();
+        for (var c = 0; c < numSccs; c++)
+        {
+            seenSccEdge.Clear();
+            var targets = new List<int>();
+            foreach (var u in sccMembers[c])
+            {
+                foreach (var v in adj[u])
+                {
+                    var d = sccOfVertex[v];
+                    if (d != c && seenSccEdge.Add(d))
+                    {
+                        targets.Add(d);
+                    }
+                }
+            }
+            sccAdj[c] = targets;
+        }
+
+        // Chunked bitset propagation (4096 vertices = 64 ulongs per SCC per batch) keeps memory O(V) even on huge graphs.
+        const int batchWords = 64;
+        const int batchBits = batchWords * 64;
+        var sccReachableCount = new int[numSccs];
+        var bits = new ulong[numSccs * batchWords];
+
+        for (var batchStart = 0; batchStart < totalVertices; batchStart += batchBits)
+        {
+            var batchEnd = Math.Min(totalVertices, batchStart + batchBits);
+            var activeWords = ((batchEnd - batchStart) + 63) / 64;
+            Array.Clear(bits, 0, numSccs * activeWords);
+
+            for (var c = 0; c < numSccs; c++)
+            {
+                var baseOffset = c * activeWords;
+                foreach (var v in sccMembers[c])
+                {
+                    if (v >= batchStart && v < batchEnd)
+                    {
+                        var rel = v - batchStart;
+                        bits[baseOffset + (rel >> 6)] |= 1UL << (rel & 63);
+                    }
+                }
+
+                foreach (var d in sccAdj[c])
+                {
+                    var dOffset = d * activeWords;
+                    for (var w = 0; w < activeWords; w++)
+                    {
+                        bits[baseOffset + w] |= bits[dOffset + w];
+                    }
+                }
+
+                var pop = 0;
+                for (var w = 0; w < activeWords; w++)
+                {
+                    pop += BitOperations.PopCount(bits[baseOffset + w]);
+                }
+                sccReachableCount[c] += pop;
+            }
+        }
+
+        foreach (var node in nodes)
+        {
+            if (node is null || string.IsNullOrWhiteSpace(node.Id))
+            {
+                continue;
+            }
+
+            var v = idToIndex[node.Id];
+            var reachable = sccReachableCount[sccOfVertex[v]];
+            counts[node.Id] = Math.Max(0, reachable - 1);
         }
 
         return counts;
@@ -1058,13 +1334,19 @@ public sealed class HypergraphBlastRadiusEngine
             };
         }
 
+        if (issues.Count == 0 && cycles.Count > 0)
+        {
+            score += Math.Min(50.0, cycles.Count * 20.0);
+        }
+
         var errorPrWeight = nodes
-            .Where(n => n.HasError)
-            .Sum(n => n.FragilityPageRank * 40.0);
+            .Where(n => n.HasError && double.IsFinite(n.FragilityPageRank))
+            .Sum(n => Math.Max(0.0, n.FragilityPageRank) * 40.0);
 
         score += Math.Min(25.0, errorPrWeight);
 
-        return Math.Clamp((int)Math.Round(score), 0, 100);
+        var bounded = double.IsFinite(score) ? Math.Clamp(score, 0.0, 100.0) : 100.0;
+        return Math.Clamp((int)Math.Round(bounded), 0, 100);
     }
 
     private static HashSet<string> FindErrorNodeIds(
@@ -1073,47 +1355,112 @@ public sealed class HypergraphBlastRadiusEngine
         IReadOnlySet<string> cycleNodeIds)
     {
         var errorIds = new HashSet<string>(cycleNodeIds, StringComparer.Ordinal);
+        if (nodes.Count == 0 || issues.Count == 0)
+        {
+            return errorIds;
+        }
+
+        // Pre-normalize paths and build O(V) indexes to avoid O(Issues * Nodes) Path.GetFullPath calls.
+        var normalizedNodePaths = new string[nodes.Count];
+        var byIdCI = new Dictionary<string, List<int>>(nodes.Count, StringComparer.OrdinalIgnoreCase);
+        var byLabelCI = new Dictionary<string, List<int>>(nodes.Count, StringComparer.OrdinalIgnoreCase);
+        var byNormPathCI = new Dictionary<string, List<int>>(nodes.Count, StringComparer.OrdinalIgnoreCase);
+        var sqlNodes = new List<(int Index, HypergraphNode Node)>();
+
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            var node = nodes[i];
+            var normPath = NormalizePathCached(node.FilePath);
+            normalizedNodePaths[i] = normPath;
+
+            if (!byIdCI.TryGetValue(node.Id, out var idList))
+            {
+                idList = [];
+                byIdCI[node.Id] = idList;
+            }
+            idList.Add(i);
+
+            if (!byLabelCI.TryGetValue(node.Label, out var labelList))
+            {
+                labelList = [];
+                byLabelCI[node.Label] = labelList;
+            }
+            labelList.Add(i);
+
+            if (!string.IsNullOrEmpty(normPath))
+            {
+                if (!byNormPathCI.TryGetValue(normPath, out var pathList))
+                {
+                    pathList = [];
+                    byNormPathCI[normPath] = pathList;
+                }
+                pathList.Add(i);
+            }
+
+            if (node.Layer == StackLayer.Sql)
+            {
+                sqlNodes.Add((i, node));
+            }
+        }
 
         foreach (var issue in issues)
         {
             var sym = issue.RelatedSymbol?.Trim().TrimStart('@');
-            var symPrefix = sym is not null && sym.Contains('.')
-                ? sym[..sym.IndexOf('.')]
-                : sym;
+            var lastDot = sym is not null ? sym.LastIndexOf('.') : -1;
+            var symPrefix = lastDot > 0 ? sym![..lastDot] : sym;
+            var normIssuePath = NormalizePathCached(issue.FilePath);
 
-            foreach (var node in nodes)
+            if (!string.IsNullOrWhiteSpace(sym))
             {
-                if (errorIds.Contains(node.Id))
+                if (byIdCI.TryGetValue(sym, out var idMatches))
                 {
-                    continue;
+                    foreach (var idx in idMatches) errorIds.Add(nodes[idx].Id);
                 }
 
-                if (!string.IsNullOrWhiteSpace(sym))
+                if (byLabelCI.TryGetValue(sym, out var labelMatches))
+                {
+                    foreach (var idx in labelMatches) errorIds.Add(nodes[idx].Id);
+                }
+
+                if (!string.IsNullOrWhiteSpace(symPrefix) && byLabelCI.TryGetValue(symPrefix, out var prefixMatches))
                 {
                     var hasQualifiedDot = sym.Contains('.', StringComparison.Ordinal);
-                    if (string.Equals(node.Id, sym, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(node.Label, sym, StringComparison.OrdinalIgnoreCase) ||
-                        (!string.IsNullOrWhiteSpace(symPrefix) &&
-                         string.Equals(node.Label, symPrefix, StringComparison.OrdinalIgnoreCase) &&
-                         (hasQualifiedDot || string.IsNullOrEmpty(issue.FilePath) || string.IsNullOrEmpty(node.FilePath) || PathsEqual(node.FilePath, issue.FilePath))))
+                    foreach (var idx in prefixMatches)
                     {
-                        errorIds.Add(node.Id);
-                        continue;
-                    }
-
-                    if (node.Layer == StackLayer.Sql &&
-                        (string.Equals(node.Label, sym, StringComparison.OrdinalIgnoreCase) ||
-                         node.Label.EndsWith("." + sym, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        errorIds.Add(node.Id);
-                        continue;
+                        var normNodePath = normalizedNodePaths[idx];
+                        if (hasQualifiedDot ||
+                            string.IsNullOrEmpty(normIssuePath) ||
+                            string.IsNullOrEmpty(normNodePath) ||
+                            string.Equals(normNodePath, normIssuePath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            errorIds.Add(nodes[idx].Id);
+                        }
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(issue.FilePath) &&
-                    !string.IsNullOrWhiteSpace(node.FilePath) &&
-                    PathsEqual(node.FilePath, issue.FilePath))
+                var dotSuffix = "." + sym;
+                foreach (var (idx, sqlNode) in sqlNodes)
                 {
+                    if (!errorIds.Contains(sqlNode.Id) &&
+                        (string.Equals(sqlNode.Label, sym, StringComparison.OrdinalIgnoreCase) ||
+                         sqlNode.Label.EndsWith(dotSuffix, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        errorIds.Add(sqlNode.Id);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(normIssuePath) &&
+                byNormPathCI.TryGetValue(normIssuePath, out var pathMatches))
+            {
+                foreach (var idx in pathMatches)
+                {
+                    var node = nodes[idx];
+                    if (errorIds.Contains(node.Id))
+                    {
+                        continue;
+                    }
+
                     if (node.Layer == StackLayer.TypeScript && node.Id.StartsWith("ts:file:", StringComparison.Ordinal))
                     {
                         if (issue.Layer == StackLayer.TypeScript)
@@ -1130,6 +1477,23 @@ public sealed class HypergraphBlastRadiusEngine
         }
 
         return errorIds;
+    }
+
+    private static string NormalizePathCached(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return Path.GetFullPath(path).Replace('\\', '/');
+        }
+        catch
+        {
+            return path.Replace('\\', '/');
+        }
     }
 
     private static string ResolveOrCreateExtraNode(
@@ -1244,6 +1608,40 @@ public sealed class HypergraphBlastRadiusEngine
         return result;
     }
 
+    private static string? ResolveCanonicalTableName(
+        string rawTable,
+        IReadOnlyDictionary<string, string> canonicalTableNames,
+        IReadOnlyDictionary<string, List<SqlColumnSchema>> columnsByTable)
+    {
+        if (canonicalTableNames.TryGetValue(rawTable, out var canon))
+        {
+            return canon;
+        }
+
+        if (!rawTable.Contains('.', StringComparison.Ordinal))
+        {
+            var suffix = "." + rawTable;
+            string? uniqueMatch = null;
+            foreach (var candidate in columnsByTable.Keys)
+            {
+                if (candidate.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (uniqueMatch is not null)
+                    {
+                        return null;
+                    }
+                    uniqueMatch = candidate;
+                }
+            }
+            if (uniqueMatch is not null)
+            {
+                return uniqueMatch;
+            }
+        }
+
+        return null;
+    }
+
     private static string? ResolveColumnTable(
         string? sourceAlias,
         string columnName,
@@ -1256,12 +1654,43 @@ public sealed class HypergraphBlastRadiusEngine
             var rawTable = parsedSql.TableAliases.TryGetValue(sourceAlias, out var mapped)
                 ? mapped
                 : sourceAlias;
-            return canonicalTableNames.TryGetValue(rawTable, out var canon) ? canon : rawTable;
+
+            var direct = ResolveCanonicalTableName(rawTable, canonicalTableNames, columnsByTable);
+            if (direct is not null)
+            {
+                return direct;
+            }
+
+            if (!rawTable.Contains('.', StringComparison.Ordinal))
+            {
+                var suffix = "." + rawTable;
+                string? refMatch = null;
+                foreach (var refTable in parsedSql.ReferencedTables)
+                {
+                    var canonRef = ResolveCanonicalTableName(refTable, canonicalTableNames, columnsByTable) ?? refTable;
+                    if (string.Equals(canonRef, rawTable, StringComparison.OrdinalIgnoreCase) ||
+                        canonRef.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (refMatch is not null && !string.Equals(refMatch, canonRef, StringComparison.OrdinalIgnoreCase))
+                        {
+                            refMatch = null;
+                            break;
+                        }
+                        refMatch = canonRef;
+                    }
+                }
+                if (refMatch is not null)
+                {
+                    return refMatch;
+                }
+            }
+
+            return rawTable;
         }
 
         foreach (var rawTable in parsedSql.ReferencedTables)
         {
-            var tableName = canonicalTableNames.TryGetValue(rawTable, out var canon) ? canon : rawTable;
+            var tableName = ResolveCanonicalTableName(rawTable, canonicalTableNames, columnsByTable) ?? rawTable;
             if (FindColumnInTable(tableName, columnName, columnsByTable) is not null)
             {
                 return tableName;
@@ -1292,9 +1721,47 @@ public sealed class HypergraphBlastRadiusEngine
         return null;
     }
 
+    private static bool TryGetSqlLocation(
+        IReadOnlyDictionary<string, (string FilePath, int LineNumber)> sqlLocations,
+        string tableName,
+        out (string FilePath, int LineNumber) location)
+    {
+        if (sqlLocations.TryGetValue(tableName, out location))
+        {
+            return true;
+        }
+
+        var dot = tableName.LastIndexOf('.');
+        if (dot >= 0 && dot < tableName.Length - 1)
+        {
+            var shortName = tableName[(dot + 1)..];
+            return sqlLocations.TryGetValue(shortName, out location);
+        }
+
+        location = default;
+        return false;
+    }
+
+    private static string UnquoteSqlIdentifier(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (trimmed.Length >= 2)
+        {
+            if ((trimmed.StartsWith('"') && trimmed.EndsWith('"')) ||
+                (trimmed.StartsWith('`') && trimmed.EndsWith('`')) ||
+                (trimmed.StartsWith('[') && trimmed.EndsWith(']')))
+            {
+                return trimmed[1..^1].Trim();
+            }
+        }
+        return trimmed;
+    }
+
     private static Dictionary<string, (string FilePath, int LineNumber)> LocateSqlTables(string repoPath)
     {
         var map = new Dictionary<string, (string FilePath, int LineNumber)>(StringComparer.OrdinalIgnoreCase);
+        var ambiguousShortNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         if (string.IsNullOrWhiteSpace(repoPath) || !Directory.Exists(repoPath))
         {
             return map;
@@ -1317,13 +1784,30 @@ public sealed class HypergraphBlastRadiusEngine
                 var line = lines[i];
                 var match = Regex.Match(
                     line,
-                    @"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[\w""`\[]+\.)?([A-Za-z_][A-Za-z0-9_]*)",
+                    @"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(""[^""]+""|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?(""[^""]+""|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)",
                     RegexOptions.IgnoreCase);
 
                 if (match.Success)
                 {
-                    var tableName = match.Groups[1].Value;
-                    map.TryAdd(tableName, (sqlFile, i + 1));
+                    var schemaPart = match.Groups[1].Success ? UnquoteSqlIdentifier(match.Groups[1].Value) : null;
+                    var tablePart = UnquoteSqlIdentifier(match.Groups[2].Value);
+                    var fullName = string.IsNullOrWhiteSpace(schemaPart)
+                        ? tablePart
+                        : $"{schemaPart}.{tablePart}";
+
+                    map.TryAdd(fullName, (sqlFile, i + 1));
+
+                    if (!string.IsNullOrWhiteSpace(schemaPart))
+                    {
+                        if (!ambiguousShortNames.Contains(tablePart))
+                        {
+                            if (!map.TryAdd(tablePart, (sqlFile, i + 1)))
+                            {
+                                map.Remove(tablePart);
+                                ambiguousShortNames.Add(tablePart);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1334,7 +1818,10 @@ public sealed class HypergraphBlastRadiusEngine
     private static IEnumerable<string> EnumerateSqlFiles(string repoPath)
     {
         var pending = new Stack<string>();
-        pending.Push(Path.GetFullPath(repoPath));
+        var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rootFull = Path.GetFullPath(repoPath);
+        visitedDirs.Add(rootFull);
+        pending.Push(rootFull);
 
         while (pending.Count > 0)
         {
@@ -1351,9 +1838,28 @@ public sealed class HypergraphBlastRadiusEngine
 
             foreach (var sub in subDirs)
             {
-                if (!ExcludedDirectories.Contains(Path.GetFileName(sub)))
+                if (ExcludedDirectories.Contains(Path.GetFileName(sub)))
                 {
-                    pending.Push(sub);
+                    continue;
+                }
+
+                try
+                {
+                    var attrs = File.GetAttributes(sub);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    var fullSub = Path.GetFullPath(sub);
+                    if (visitedDirs.Add(fullSub))
+                    {
+                        pending.Push(fullSub);
+                    }
+                }
+                catch
+                {
+                    // Skip inaccessible directory
                 }
             }
 
@@ -1380,8 +1886,8 @@ public sealed class HypergraphBlastRadiusEngine
 
         foreach (var args in new[]
         {
-            new[] { "-C", repoPath, "diff", "--name-only" },
-            new[] { "-C", repoPath, "diff", "--cached", "--name-only" }
+            new[] { "-c", "core.quotepath=false", "-C", repoPath, "diff", "--relative", "--name-only" },
+            new[] { "-c", "core.quotepath=false", "-C", repoPath, "diff", "--relative", "--cached", "--name-only" }
         })
         {
             try
@@ -1406,8 +1912,8 @@ public sealed class HypergraphBlastRadiusEngine
                     continue;
                 }
 
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                 var stderrTask = proc.StandardError.ReadToEndAsync();
-                var stdout = proc.StandardOutput.ReadToEnd();
 
                 if (!proc.WaitForExit(5000))
                 {
@@ -1415,6 +1921,7 @@ public sealed class HypergraphBlastRadiusEngine
                     continue;
                 }
 
+                var stdout = stdoutTask.GetAwaiter().GetResult();
                 _ = stderrTask.GetAwaiter().GetResult();
 
                 if (proc.ExitCode != 0)
@@ -1445,22 +1952,29 @@ public sealed class HypergraphBlastRadiusEngine
         var normNode = nodeFilePath.Replace('\\', '/');
         var normGit = gitRelativePath.Replace('\\', '/').TrimStart('/');
 
-        if (normNode.Equals(normGit, StringComparison.OrdinalIgnoreCase) ||
-            normNode.EndsWith("/" + normGit, StringComparison.OrdinalIgnoreCase))
+        try
+        {
+            var combined = Path.GetFullPath(Path.Combine(repoPath, gitRelativePath)).Replace('\\', '/');
+            var fullNode = Path.IsPathRooted(nodeFilePath)
+                ? Path.GetFullPath(nodeFilePath).Replace('\\', '/')
+                : Path.GetFullPath(Path.Combine(repoPath, nodeFilePath)).Replace('\\', '/');
+            if (string.Equals(combined, fullNode, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        catch
+        {
+            // Fallback below if path normalization fails
+        }
+
+        if (!Path.IsPathRooted(nodeFilePath) &&
+            string.Equals(normNode.TrimStart('/'), normGit, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        try
-        {
-            var combined = Path.GetFullPath(Path.Combine(repoPath, gitRelativePath)).Replace('\\', '/');
-            var fullNode = Path.GetFullPath(nodeFilePath).Replace('\\', '/');
-            return string.Equals(combined, fullNode, StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
+        return false;
     }
 
     private static bool PathsEqual(string a, string b)

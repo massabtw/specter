@@ -47,6 +47,89 @@ public sealed class CrossStackContractUnifier
         "$http"
     };
 
+    private static readonly HashSet<string> NonHttpObjectNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "map",
+        "set",
+        "weakmap",
+        "weakset",
+        "headers",
+        "searchparams",
+        "urlsearchparams",
+        "params",
+        "queryparams",
+        "formdata",
+        "cache",
+        "caches",
+        "storage",
+        "localstorage",
+        "sessionstorage",
+        "reflect",
+        "cookies",
+        "store",
+        "dict",
+        "dictionary"
+    };
+
+    private static readonly string[] NonHttpReceiverSuffixes =
+    [
+        "Map",
+        "Cache",
+        "Set",
+        "Store",
+        "Storage",
+        "Headers",
+        "Params",
+        "Dict",
+        "Dictionary",
+        "Registry",
+        "Lookup",
+        "Config",
+        "Options",
+        "Settings",
+        "Cookies",
+        "Bucket",
+        "Queue",
+        "Stack",
+        "Pool",
+        "Bag"
+    ];
+
+    private static readonly HashSet<string> NonHttpTypeNames = new(StringComparer.Ordinal)
+    {
+        "Map",
+        "WeakMap",
+        "ReadonlyMap",
+        "Set",
+        "WeakSet",
+        "ReadonlySet",
+        "Headers",
+        "URLSearchParams",
+        "FormData",
+        "Storage",
+        "Cache",
+        "CacheStorage"
+    };
+
+    private static bool IsLikelyNonHttpReceiverName(string receiverName)
+    {
+        if (NonHttpObjectNames.Contains(receiverName))
+        {
+            return true;
+        }
+
+        foreach (var suffix in NonHttpReceiverSuffixes)
+        {
+            if (receiverName.Length > suffix.Length &&
+                receiverName.EndsWith(suffix, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static readonly HashSet<string> HttpMethodVerbs = new(StringComparer.OrdinalIgnoreCase)
     {
         "get",
@@ -63,6 +146,8 @@ public sealed class CrossStackContractUnifier
     {
         "Promise",
         "Observable",
+        "AxiosResponse",
+        "HttpResponse",
         "Array",
         "ReadonlyArray",
         "Readonly",
@@ -102,7 +187,11 @@ public sealed class CrossStackContractUnifier
         "api",
         "endpoint",
         "server",
-        "backend"
+        "backend",
+        "prefix",
+        "root",
+        "gateway",
+        "basepath"
     };
 
     public TsRepoAnalysis AnalyzeAndUnify(
@@ -115,8 +204,9 @@ public sealed class CrossStackContractUnifier
 
         var parsedInterfaces = new List<ParsedTsInterface>();
         var allApiCalls = new List<TsApiCallSite>();
-        var typeAliases = new Dictionary<string, List<TsToken>>(StringComparer.Ordinal);
+        var typeAliases = new Dictionary<string, TsTypeAliasDef>(StringComparer.Ordinal);
         var enumKinds = new Dictionary<string, SemanticKind>(StringComparer.Ordinal);
+        var csharpEnums = RoslynEngine.DapperSchemaAnalyzer.ExtractEnumNames(repoPath);
 
         foreach (var filePath in EnumerateTsFiles(repoPath))
         {
@@ -152,6 +242,8 @@ public sealed class CrossStackContractUnifier
             }
         }
 
+        parsedInterfaces = ExpandTsInheritance(parsedInterfaces);
+
         var interfaces = parsedInterfaces.Select(p => p.Interface).ToList();
         var issues = CompareCrossStackContracts(
             parsedInterfaces,
@@ -159,9 +251,77 @@ public sealed class CrossStackContractUnifier
             csharpDtos,
             endpoints,
             typeAliases,
-            enumKinds);
+            enumKinds,
+            csharpEnums);
 
         return new TsRepoAnalysis(interfaces, allApiCalls, issues);
+    }
+
+    private static List<ParsedTsInterface> ExpandTsInheritance(List<ParsedTsInterface> parsedInterfaces)
+    {
+        var byName = new Dictionary<string, List<ParsedTsInterface>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in parsedInterfaces)
+        {
+            AddToMultiMap(byName, p.Interface.Name, p);
+        }
+
+        List<ParsedTsProperty> ResolveProps(ParsedTsInterface item, HashSet<string> visiting)
+        {
+            if (item.BaseNames.Count == 0 || !visiting.Add(item.Interface.Name))
+            {
+                return item.Properties;
+            }
+
+            try
+            {
+                var merged = new List<ParsedTsProperty>(item.Properties);
+                var seen = new HashSet<string>(item.Properties.Select(p => p.Property.Name), StringComparer.OrdinalIgnoreCase);
+
+                foreach (var baseName in item.BaseNames)
+                {
+                    if (!byName.TryGetValue(baseName, out var baseList) || baseList.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    var preferredBase = baseList.FirstOrDefault(b =>
+                        string.Equals(b.Interface.FilePath, item.Interface.FilePath, StringComparison.OrdinalIgnoreCase)) ?? baseList[0];
+
+                    foreach (var inherited in ResolveProps(preferredBase, visiting))
+                    {
+                        if (seen.Add(inherited.Property.Name))
+                        {
+                            merged.Add(inherited);
+                        }
+                    }
+                }
+
+                return merged;
+            }
+            finally
+            {
+                visiting.Remove(item.Interface.Name);
+            }
+        }
+
+        var expanded = new List<ParsedTsInterface>(parsedInterfaces.Count);
+        foreach (var item in parsedInterfaces)
+        {
+            if (item.BaseNames.Count == 0)
+            {
+                expanded.Add(item);
+                continue;
+            }
+
+            var mergedProps = ResolveProps(item, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            var updatedIface = item.Interface with
+            {
+                Properties = mergedProps.Select(p => p.Property).ToList()
+            };
+            expanded.Add(item with { Interface = updatedIface, Properties = mergedProps });
+        }
+
+        return expanded;
     }
 
     private static IEnumerable<string> EnumerateTsFiles(string repoPath)
@@ -244,8 +404,9 @@ public sealed class CrossStackContractUnifier
         IReadOnlyList<TsApiCallSite> apiCalls,
         IReadOnlyList<CSharpDtoInfo> csharpDtos,
         IReadOnlyList<AspNetEndpointInfo> endpoints,
-        IReadOnlyDictionary<string, List<TsToken>> typeAliases,
-        IReadOnlyDictionary<string, SemanticKind> enumKinds)
+        IReadOnlyDictionary<string, TsTypeAliasDef> typeAliases,
+        IReadOnlyDictionary<string, SemanticKind> enumKinds,
+        IReadOnlySet<string> csharpEnums)
     {
         var issues = new List<DiagnosticIssue>();
         if (parsedInterfaces.Count == 0 || csharpDtos.Count == 0)
@@ -273,7 +434,7 @@ public sealed class CrossStackContractUnifier
         var matchedPairs = new HashSet<(string TsFile, int TsLine, string TsName, string CsName)>();
         var routeMatchedTsInterfaces = new HashSet<(string TsFile, int TsLine, string TsName)>();
 
-        // 1. Route binding: TsApiCallSite.NormalizedRoute == AspNetEndpointInfo.RouteTemplate -> ResponseDtoType
+        // 1. Route binding: TsApiCallSite.NormalizedRoute == AspNetEndpointInfo.RouteTemplate (and matching HttpMethod) -> ResponseDtoType
         foreach (var call in apiCalls)
         {
             if (string.IsNullOrWhiteSpace(call.ExpectedTsInterface))
@@ -286,9 +447,17 @@ public sealed class CrossStackContractUnifier
                 continue;
             }
 
+            var sameFileTs = candidateTsList
+                .Where(t => string.Equals(t.Interface.FilePath, call.FilePath, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var targetTsList = sameFileTs.Count > 0 ? sameFileTs : candidateTsList;
+
             var matchingEndpoints = endpoints
-                .Where(ep => RoutesMatch(call.NormalizedRoute, ep.RouteTemplate))
-                .OrderByDescending(ep => string.Equals(ep.HttpMethod, call.HttpMethod, StringComparison.OrdinalIgnoreCase))
+                .Where(ep => RoutesMatch(call.NormalizedRoute, ep.RouteTemplate) &&
+                             (string.IsNullOrWhiteSpace(call.HttpMethod) ||
+                              string.IsNullOrWhiteSpace(ep.HttpMethod) ||
+                              string.Equals(ep.HttpMethod, call.HttpMethod, StringComparison.OrdinalIgnoreCase)))
+                .OrderByDescending(ep => RouteSpecificityScore(call.NormalizedRoute, ep.RouteTemplate))
                 .ToList();
 
             foreach (var ep in matchingEndpoints)
@@ -299,13 +468,17 @@ public sealed class CrossStackContractUnifier
                     continue;
                 }
 
-                var matchedDto = ResolveCSharpDto(dtoName, dtosByExactName, dtosByNormalizedName);
+                var matchedDto = ResolveCSharpDto(
+                    dtoName,
+                    dtosByExactName,
+                    dtosByNormalizedName,
+                    targetTsList[0]);
                 if (matchedDto is null)
                 {
                     continue;
                 }
 
-                foreach (var tsIf in candidateTsList)
+                foreach (var tsIf in targetTsList)
                 {
                     var tsKey = (tsIf.Interface.FilePath, tsIf.Interface.LineNumber, tsIf.Interface.Name);
                     routeMatchedTsInterfaces.Add(tsKey);
@@ -318,6 +491,7 @@ public sealed class CrossStackContractUnifier
                             dtosByNormalizedName,
                             typeAliases,
                             enumKinds,
+                            csharpEnums,
                             issues);
                     }
                 }
@@ -349,6 +523,7 @@ public sealed class CrossStackContractUnifier
                     dtosByNormalizedName,
                     typeAliases,
                     enumKinds,
+                    csharpEnums,
                     issues);
             }
         }
@@ -359,7 +534,8 @@ public sealed class CrossStackContractUnifier
     private static CSharpDtoInfo? ResolveCSharpDto(
         string name,
         IReadOnlyDictionary<string, List<CSharpDtoInfo>> byExact,
-        IReadOnlyDictionary<string, List<CSharpDtoInfo>> byNormalized)
+        IReadOnlyDictionary<string, List<CSharpDtoInfo>> byNormalized,
+        ParsedTsInterface? targetTs = null)
     {
         if (byExact.TryGetValue(name, out var exactList) && exactList.Count > 0)
         {
@@ -372,6 +548,42 @@ public sealed class CrossStackContractUnifier
             return normList[0];
         }
 
+        var ltIdx = name.IndexOf('<');
+        var gtIdx = name.LastIndexOf('>');
+        if (ltIdx > 0 && gtIdx > ltIdx)
+        {
+            var outerName = name[..ltIdx].Trim();
+            var outerDto = ResolveCSharpDto(outerName, byExact, byNormalized);
+
+            var innerRaw = name[(ltIdx + 1)..gtIdx].Trim();
+            var unwrappedInner = UnwrapCSharpTypeName(innerRaw);
+            CSharpDtoInfo? innerDto = null;
+            if (!string.IsNullOrWhiteSpace(unwrappedInner) &&
+                !string.Equals(unwrappedInner, name, StringComparison.Ordinal))
+            {
+                innerDto = ResolveCSharpDto(unwrappedInner, byExact, byNormalized, targetTs);
+            }
+
+            if (outerDto is not null && innerDto is not null && targetTs is not null)
+            {
+                var tsNorm = NormalizeContractName(targetTs.Interface.Name);
+                if (string.Equals(tsNorm, NormalizeContractName(innerDto.Name), StringComparison.OrdinalIgnoreCase))
+                {
+                    return innerDto;
+                }
+                if (string.Equals(tsNorm, NormalizeContractName(outerDto.Name), StringComparison.OrdinalIgnoreCase))
+                {
+                    return outerDto;
+                }
+
+                var outerOverlap = targetTs.Properties.Count(p => FindMatchingCSharpProperty(p.Property.Name, outerDto.Properties) is not null);
+                var innerOverlap = targetTs.Properties.Count(p => FindMatchingCSharpProperty(p.Property.Name, innerDto.Properties) is not null);
+                return innerOverlap > outerOverlap ? innerDto : outerDto;
+            }
+
+            return outerDto ?? innerDto;
+        }
+
         return null;
     }
 
@@ -379,8 +591,9 @@ public sealed class CrossStackContractUnifier
         ParsedTsInterface parsedTs,
         CSharpDtoInfo dto,
         IReadOnlyDictionary<string, List<CSharpDtoInfo>> dtosByNormalizedName,
-        IReadOnlyDictionary<string, List<TsToken>> typeAliases,
+        IReadOnlyDictionary<string, TsTypeAliasDef> typeAliases,
         IReadOnlyDictionary<string, SemanticKind> enumKinds,
+        IReadOnlySet<string> csharpEnums,
         List<DiagnosticIssue> issues)
     {
         var tsIf = parsedTs.Interface;
@@ -407,7 +620,12 @@ public sealed class CrossStackContractUnifier
             }
 
             // SPC008_NULLABILITY_DRIFT
-            var tsAllowsNullOrOptional = tsProp.AllowsNull || tsProp.IsOptional;
+            var allowsNull = tsProp.AllowsNull ||
+                             TsFileAnalyzer.CheckAllowsNullWithAliases(
+                                 tsPropMeta.TypeTokens,
+                                 typeAliases,
+                                 new HashSet<string>(StringComparer.Ordinal));
+            var tsAllowsNullOrOptional = allowsNull || tsProp.IsOptional;
             if (csProp.IsNullable != tsAllowsNullOrOptional)
             {
                 var detail = csProp.IsNullable
@@ -432,7 +650,7 @@ public sealed class CrossStackContractUnifier
             }
 
             // SPC009_TYPE_MISMATCH
-            var csTypeInfo = ClassifyCSharpType(csProp.TypeName, dtosByNormalizedName);
+            var csTypeInfo = ClassifyCSharpType(csProp.TypeName, dtosByNormalizedName, csharpEnums);
             var tsTypeInfo = ClassifyTsType(tsPropMeta.TypeTokens, typeAliases, enumKinds);
 
             if (!AreTypesCompatible(csTypeInfo, tsTypeInfo))
@@ -456,26 +674,35 @@ public sealed class CrossStackContractUnifier
         string tsName,
         IReadOnlyList<CSharpPropertyInfo> csProperties)
     {
-        foreach (var p in csProperties)
+        // Exclude [JsonIgnore] properties since they are never serialized to JSON.
+        var serializable = csProperties.Where(p => !p.IsJsonIgnored).ToList();
+
+        // 1. Exact Ordinal match on serialized JSON name ([JsonPropertyName] or C# Name)
+        foreach (var p in serializable)
         {
-            if (string.Equals(p.Name, tsName, StringComparison.Ordinal))
+            var effectiveName = p.JsonName ?? p.Name;
+            if (string.Equals(effectiveName, tsName, StringComparison.Ordinal))
             {
                 return p;
             }
         }
 
-        foreach (var p in csProperties)
+        // 2. Case-insensitive match on effective JSON name
+        foreach (var p in serializable)
         {
-            if (string.Equals(p.Name, tsName, StringComparison.OrdinalIgnoreCase))
+            var effectiveName = p.JsonName ?? p.Name;
+            if (string.Equals(effectiveName, tsName, StringComparison.OrdinalIgnoreCase))
             {
                 return p;
             }
         }
 
+        // 3. Normalized underscore-insensitive match on effective JSON name (only when JsonName wasn't explicitly pinned, or on JsonName too)
         var normalizedTs = NormalizeIdentifier(tsName);
-        foreach (var p in csProperties)
+        foreach (var p in serializable)
         {
-            if (string.Equals(NormalizeIdentifier(p.Name), normalizedTs, StringComparison.OrdinalIgnoreCase))
+            var effectiveName = p.JsonName ?? p.Name;
+            if (string.Equals(NormalizeIdentifier(effectiveName), normalizedTs, StringComparison.OrdinalIgnoreCase))
             {
                 return p;
             }
@@ -532,7 +759,9 @@ public sealed class CrossStackContractUnifier
     internal static string NormalizeContractName(string name)
     {
         var current = name.Trim();
-        var dotIdx = current.LastIndexOf('.');
+        var ltIdx = current.IndexOf('<');
+        var dotScope = ltIdx >= 0 ? current[..ltIdx] : current;
+        var dotIdx = dotScope.LastIndexOf('.');
         if (dotIdx >= 0 && dotIdx < current.Length - 1)
         {
             current = current[(dotIdx + 1)..];
@@ -582,7 +811,10 @@ public sealed class CrossStackContractUnifier
                 var outerSimple = outer.Contains('.') ? outer[(outer.LastIndexOf('.') + 1)..] : outer;
                 if (outerSimple is "Task" or "ValueTask" or "ActionResult" or "List" or "IList" or
                     "IReadOnlyList" or "IEnumerable" or "ICollection" or "IReadOnlyCollection" or
-                    "Collection" or "HashSet" or "Nullable")
+                    "Collection" or "HashSet" or "Nullable" or
+                    "ImmutableArray" or "ImmutableList" or "ImmutableHashSet" or "ImmutableSortedSet" or
+                    "IReadOnlySet" or "ReadOnlyCollection" or "ConcurrentBag" or "SortedSet" or
+                    "LinkedList" or "Queue" or "Stack")
                 {
                     current = current[(ltIdx + 1)..gtIdx].Trim().TrimEnd('?');
                     continue;
@@ -592,7 +824,9 @@ public sealed class CrossStackContractUnifier
             break;
         }
 
-        var lastDot = current.LastIndexOf('.');
+        var finalLtIdx = current.IndexOf('<');
+        var dotScope = finalLtIdx >= 0 ? current[..finalLtIdx] : current;
+        var lastDot = dotScope.LastIndexOf('.');
         if (lastDot >= 0 && lastDot < current.Length - 1)
         {
             current = current[(lastDot + 1)..];
@@ -612,30 +846,85 @@ public sealed class CrossStackContractUnifier
         var segsA = SplitRouteSegments(routeA);
         var segsB = SplitRouteSegments(routeB);
 
-        if (segsA.Length != segsB.Length)
+        var m = segsA.Length;
+        var n = segsB.Length;
+        var dp = new bool[m + 1, n + 1];
+        dp[m, n] = true;
+
+        static bool IsParam(string seg) => seg.StartsWith('{') && seg.EndsWith('}');
+        static bool IsCatchAll(string seg) => IsParam(seg) && seg.StartsWith("{*", StringComparison.Ordinal);
+        static bool IsOptional(string seg) => IsParam(seg) && !IsCatchAll(seg) && seg.EndsWith("?}", StringComparison.Ordinal);
+
+        for (var i = m; i >= 0; i--)
         {
-            return false;
+            for (var j = n; j >= 0; j--)
+            {
+                if (i == m && j == n)
+                {
+                    continue;
+                }
+
+                var match = false;
+                if (i < m && IsCatchAll(segsA[i]))
+                {
+                    match |= dp[i + 1, j];
+                    if (j < n)
+                    {
+                        match |= dp[i, j + 1];
+                    }
+                }
+                if (j < n && IsCatchAll(segsB[j]))
+                {
+                    match |= dp[i, j + 1];
+                    if (i < m)
+                    {
+                        match |= dp[i + 1, j];
+                    }
+                }
+                if (i < m && IsOptional(segsA[i]))
+                {
+                    match |= dp[i + 1, j];
+                }
+                if (j < n && IsOptional(segsB[j]))
+                {
+                    match |= dp[i, j + 1];
+                }
+
+                if (i < m && j < n)
+                {
+                    var a = segsA[i];
+                    var b = segsB[j];
+                    if (IsParam(a) || IsParam(b) ||
+                        string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match |= dp[i + 1, j + 1];
+                    }
+                }
+
+                dp[i, j] = match;
+            }
         }
 
-        for (var i = 0; i < segsA.Length; i++)
+        return dp[0, 0];
+    }
+
+    private static int RouteSpecificityScore(string callRoute, string epRoute)
+    {
+        var a = SplitRouteSegments(callRoute);
+        var b = SplitRouteSegments(epRoute);
+        var score = 0;
+        for (var k = 0; k < Math.Min(a.Length, b.Length); k++)
         {
-            var a = segsA[i];
-            var b = segsB[i];
-            var isParamA = a.StartsWith('{') && a.EndsWith('}');
-            var isParamB = b.StartsWith('{') && b.EndsWith('}');
-
-            if (isParamA && isParamB)
+            if (string.Equals(a[k], b[k], StringComparison.OrdinalIgnoreCase))
             {
-                continue;
+                score += 2;
             }
-
-            if (!string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+            else if (b[k].StartsWith('{') && b[k].EndsWith('}'))
             {
-                return false;
+                score += 1;
             }
         }
-
-        return true;
+        return score;
     }
 
     private static string[] SplitRouteSegments(string route)
@@ -660,16 +949,23 @@ public sealed class CrossStackContractUnifier
             s = pathStart >= 0 ? s[pathStart..] : "/";
         }
 
-        var qIdx = s.IndexOf('?');
-        if (qIdx >= 0)
+        var braceDepth = 0;
+        for (var i = 0; i < s.Length; i++)
         {
-            s = s[..qIdx];
-        }
-
-        var hashIdx = s.IndexOf('#');
-        if (hashIdx >= 0)
-        {
-            s = s[..hashIdx];
+            var c = s[i];
+            if (c == '{')
+            {
+                braceDepth++;
+            }
+            else if (c == '}' && braceDepth > 0)
+            {
+                braceDepth--;
+            }
+            else if ((c == '?' || c == '#') && braceDepth == 0)
+            {
+                s = s[..i];
+                break;
+            }
         }
 
         if (s.Length > 1)
@@ -710,6 +1006,7 @@ public sealed class CrossStackContractUnifier
         Array,
         Dictionary,
         Object,
+        Enum,
         Union
     }
 
@@ -721,7 +1018,8 @@ public sealed class CrossStackContractUnifier
 
     private static ClassifiedType ClassifyCSharpType(
         string rawType,
-        IReadOnlyDictionary<string, List<CSharpDtoInfo>> knownDtos)
+        IReadOnlyDictionary<string, List<CSharpDtoInfo>> knownDtos,
+        IReadOnlySet<string>? knownEnums = null)
     {
         var type = rawType.Trim();
         while (type.EndsWith('?'))
@@ -734,9 +1032,14 @@ public sealed class CrossStackContractUnifier
             type = type["global::".Length..];
         }
 
+        if (StripNamespace(type) is "byte[]" or "Byte[]")
+        {
+            return new ClassifiedType(SemanticKind.String, "byte[]");
+        }
+
         if (type.EndsWith("[]", StringComparison.Ordinal))
         {
-            var elem = ClassifyCSharpType(type[..^2], knownDtos);
+            var elem = ClassifyCSharpType(type[..^2], knownDtos, knownEnums);
             return new ClassifiedType(SemanticKind.Array, ElementType: elem);
         }
 
@@ -749,24 +1052,39 @@ public sealed class CrossStackContractUnifier
 
             if (outer is "Nullable")
             {
-                return ClassifyCSharpType(inner, knownDtos);
+                return ClassifyCSharpType(inner, knownDtos, knownEnums);
+            }
+
+            if (outer is "ReadOnlyMemory" or "Memory" && StripNamespace(inner) is "byte" or "Byte")
+            {
+                return new ClassifiedType(SemanticKind.String, type);
             }
 
             if (outer is "List" or "IList" or "IReadOnlyList" or "IEnumerable" or
                 "ICollection" or "IReadOnlyCollection" or "Collection" or "HashSet" or
-                "ISet" or "IAsyncEnumerable")
+                "ISet" or "IAsyncEnumerable" or
+                "ImmutableArray" or "ImmutableList" or "ImmutableHashSet" or "ImmutableSortedSet" or
+                "IReadOnlySet" or "ReadOnlyCollection" or "ConcurrentBag" or "SortedSet" or
+                "LinkedList" or "Queue" or "Stack")
             {
-                var elem = ClassifyCSharpType(inner, knownDtos);
+                var elem = ClassifyCSharpType(inner, knownDtos, knownEnums);
                 return new ClassifiedType(SemanticKind.Array, ElementType: elem);
             }
 
             if (outer is "Dictionary" or "IDictionary" or "IReadOnlyDictionary" or "ConcurrentDictionary")
             {
-                return new ClassifiedType(SemanticKind.Dictionary);
+                var dictArgs = SplitCSharpGenericArgs(inner);
+                var valType = dictArgs.Count >= 2 ? ClassifyCSharpType(dictArgs[1], knownDtos, knownEnums) : null;
+                return new ClassifiedType(SemanticKind.Dictionary, ElementType: valType);
             }
         }
 
         var simple = StripNamespace(type);
+        if (knownEnums is not null && knownEnums.Contains(simple))
+        {
+            return new ClassifiedType(SemanticKind.Enum, simple);
+        }
+
         return simple switch
         {
             "byte" or "sbyte" or "short" or "ushort" or "int" or "uint" or
@@ -798,19 +1116,50 @@ public sealed class CrossStackContractUnifier
         };
     }
 
+    private static List<string> SplitCSharpGenericArgs(string inner)
+    {
+        var result = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < inner.Length; i++)
+        {
+            switch (inner[i])
+            {
+                case '<' or '(' or '[' or '{':
+                    depth++;
+                    break;
+                case '>' or ')' or ']' or '}':
+                    if (depth > 0) depth--;
+                    break;
+                case ',' when depth == 0:
+                    result.Add(inner[start..i].Trim());
+                    start = i + 1;
+                    break;
+            }
+        }
+        if (start < inner.Length)
+        {
+            result.Add(inner[start..].Trim());
+        }
+        return result;
+    }
+
     private static string StripNamespace(string typeName)
     {
-        var idx = typeName.LastIndexOf('.');
+        var ltIdx = typeName.IndexOf('<');
+        var searchScope = ltIdx >= 0 ? typeName[..ltIdx] : typeName;
+        var idx = searchScope.LastIndexOf('.');
         return idx >= 0 && idx < typeName.Length - 1 ? typeName[(idx + 1)..] : typeName;
     }
 
     private static ClassifiedType ClassifyTsType(
         IReadOnlyList<TsToken> tokens,
-        IReadOnlyDictionary<string, List<TsToken>> typeAliases,
+        IReadOnlyDictionary<string, TsTypeAliasDef> typeAliases,
         IReadOnlyDictionary<string, SemanticKind> enumKinds,
-        HashSet<string>? visitedAliases = null)
+        HashSet<string>? visitedAliases = null,
+        int depth = 0)
     {
-        if (tokens.Count == 0)
+        if (tokens.Count == 0 || depth > 16)
         {
             return new ClassifiedType(SemanticKind.Unknown);
         }
@@ -843,7 +1192,7 @@ public sealed class CrossStackContractUnifier
         if (nonNullParts.Count > 1)
         {
             var members = nonNullParts
-                .Select(p => ClassifyTsType(p, typeAliases, enumKinds, visitedAliases))
+                .Select(p => ClassifyTsType(p, typeAliases, enumKinds, visitedAliases, depth + 1))
                 .ToList();
             return new ClassifiedType(SemanticKind.Union, UnionMembers: members);
         }
@@ -865,7 +1214,7 @@ public sealed class CrossStackContractUnifier
             single[^2].Kind == TsTokenKind.OpenBracket &&
             single[^1].Kind == TsTokenKind.CloseBracket)
         {
-            var elem = ClassifyTsType(single.Take(single.Count - 2).ToList(), typeAliases, enumKinds, visitedAliases);
+            var elem = ClassifyTsType(single.Take(single.Count - 2).ToList(), typeAliases, enumKinds, visitedAliases, depth + 1);
             return new ClassifiedType(SemanticKind.Array, ElementType: elem);
         }
 
@@ -878,12 +1227,19 @@ public sealed class CrossStackContractUnifier
         // Inline object type: { ... }
         if (single[0].Kind == TsTokenKind.OpenBrace && single[^1].Kind == TsTokenKind.CloseBrace)
         {
-            // Check index signature { [key: string]: T }
-            if (single.Count >= 4 && single[1].Kind == TsTokenKind.OpenBracket)
+            // Check top-level index signature { ... [key: string]: T ... }
+            if (TryExtractIndexSignatureValueTokens(single, out var idxValTokens))
             {
-                return new ClassifiedType(SemanticKind.Dictionary);
+                var valType = ClassifyTsType(idxValTokens, typeAliases, enumKinds, visitedAliases, depth + 1);
+                return new ClassifiedType(SemanticKind.Dictionary, ElementType: valType);
             }
             return new ClassifiedType(SemanticKind.Object);
+        }
+
+        // Negative numeric literal: -1
+        if (single.Count == 2 && single[0].Kind == TsTokenKind.Minus && single[1].Kind == TsTokenKind.NumberLiteral)
+        {
+            return new ClassifiedType(SemanticKind.Number);
         }
 
         // Single token primitive / literal / alias / enum / named interface
@@ -908,26 +1264,26 @@ public sealed class CrossStackContractUnifier
                 "boolean" or "true" or "false" => new ClassifiedType(SemanticKind.Boolean),
                 "Date" => new ClassifiedType(SemanticKind.Date),
                 "object" => new ClassifiedType(SemanticKind.Object),
-                _ => ResolveNamedTsType(tok.Text, typeAliases, enumKinds, visitedAliases)
+                _ => ResolveNamedTsType(tok.Text, typeAliases, enumKinds, visitedAliases, depth)
             };
         }
 
-        // Generic form: Array<T>, ReadonlyArray<T>, Record<K, V>, Readonly<T>, Partial<T>, etc.
+        // Generic form: Array<T>, ReadonlyArray<T>, Record<K, V>, Ns.Array<T>, Maybe<T>, etc.
         var ltIdx = -1;
         var gtIdx = single.Count - 1;
         if (single[^1].Kind == TsTokenKind.GreaterThan)
         {
-            var depth = 0;
+            var angleDepth = 0;
             for (var i = single.Count - 1; i >= 0; i--)
             {
                 if (single[i].Kind == TsTokenKind.GreaterThan)
                 {
-                    depth++;
+                    angleDepth++;
                 }
                 else if (single[i].Kind == TsTokenKind.LessThan)
                 {
-                    depth--;
-                    if (depth == 0)
+                    angleDepth--;
+                    if (angleDepth == 0)
                     {
                         ltIdx = i;
                         break;
@@ -936,25 +1292,53 @@ public sealed class CrossStackContractUnifier
             }
         }
 
-        if (ltIdx == 1 && gtIdx > ltIdx + 1)
+        if (ltIdx >= 1 && gtIdx > ltIdx + 1 && IsDottedIdentifierPrefix(single, ltIdx))
         {
-            var genericName = single[0].Text;
+            var genericName = single[ltIdx - 1].Text;
             var innerTokens = single.Skip(ltIdx + 1).Take(gtIdx - ltIdx - 1).ToList();
             if (genericName is "Array" or "ReadonlyArray")
             {
-                var elem = ClassifyTsType(innerTokens, typeAliases, enumKinds, visitedAliases);
+                var elem = ClassifyTsType(innerTokens, typeAliases, enumKinds, visitedAliases, depth + 1);
                 return new ClassifiedType(SemanticKind.Array, ElementType: elem);
             }
 
             if (genericName is "Record")
             {
-                return new ClassifiedType(SemanticKind.Dictionary);
+                var recordArgs = SplitTopLevel(innerTokens, TsTokenKind.Comma);
+                var valType = recordArgs.Count >= 2
+                    ? ClassifyTsType(recordArgs[1], typeAliases, enumKinds, visitedAliases, depth + 1)
+                    : null;
+                return new ClassifiedType(SemanticKind.Dictionary, ElementType: valType);
             }
 
             if (genericName is "Readonly" or "Partial" or "Required" or "NonNullable")
             {
-                return ClassifyTsType(innerTokens, typeAliases, enumKinds, visitedAliases);
+                return ClassifyTsType(innerTokens, typeAliases, enumKinds, visitedAliases, depth + 1);
             }
+
+            if (typeAliases.TryGetValue(genericName, out var aliasDef))
+            {
+                var typeArgs = SplitTopLevel(innerTokens, TsTokenKind.Comma);
+                var cycleKey = $"{genericName}<{string.Join(",", typeArgs.Select(TsFileAnalyzer.FormatTypeTokensPublic))}>";
+                if (visitedAliases.Add(cycleKey))
+                {
+                    try
+                    {
+                        var expanded = ExpandGenericTypeAlias(aliasDef, typeArgs);
+                        return ClassifyTsType(expanded, typeAliases, enumKinds, visitedAliases, depth + 1);
+                    }
+                    finally
+                    {
+                        visitedAliases.Remove(cycleKey);
+                    }
+                }
+            }
+        }
+
+        // Qualified named type e.g. Models.OrderStatus
+        if (IsDottedIdentifierPrefix(single, single.Count))
+        {
+            return ResolveNamedTsType(single[^1].Text, typeAliases, enumKinds, visitedAliases, depth);
         }
 
         // Intersection type: A & B
@@ -967,20 +1351,175 @@ public sealed class CrossStackContractUnifier
         return new ClassifiedType(SemanticKind.Unknown);
     }
 
+    private static bool IsDottedIdentifierPrefix(IReadOnlyList<TsToken> tokens, int endExclusive)
+    {
+        if (endExclusive <= 0 || endExclusive % 2 == 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < endExclusive; i++)
+        {
+            if (i % 2 == 0 && tokens[i].Kind != TsTokenKind.Identifier)
+            {
+                return false;
+            }
+            if (i % 2 == 1 && tokens[i].Kind != TsTokenKind.Dot)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryExtractIndexSignatureValueTokens(
+        IReadOnlyList<TsToken> braceTokens,
+        out List<TsToken> valueTokens)
+    {
+        valueTokens = [];
+        var brace = 0;
+        var bracket = 0;
+        var paren = 0;
+        var angle = 0;
+
+        for (var i = 0; i < braceTokens.Count; i++)
+        {
+            var tok = braceTokens[i];
+            if (brace == 1 && paren == 0 && angle == 0 && bracket == 0 &&
+                tok.Kind == TsTokenKind.OpenBracket)
+            {
+                // Scan until matching ']'
+                var bDepth = 1;
+                var j = i + 1;
+                while (j < braceTokens.Count && bDepth > 0)
+                {
+                    if (braceTokens[j].Kind == TsTokenKind.OpenBracket) bDepth++;
+                    else if (braceTokens[j].Kind == TsTokenKind.CloseBracket) bDepth--;
+                    j++;
+                }
+
+                if (j < braceTokens.Count && braceTokens[j].Kind == TsTokenKind.Colon)
+                {
+                    j++; // skip ':'
+                    var vParen = 0;
+                    var vBrace = 0;
+                    var vBracket = 0;
+                    var vAngle = 0;
+                    while (j < braceTokens.Count - 1)
+                    {
+                        var vt = braceTokens[j];
+                        if (vParen == 0 && vBrace == 0 && vBracket == 0 && vAngle == 0 &&
+                            vt.Kind is TsTokenKind.Semicolon or TsTokenKind.Comma)
+                        {
+                            break;
+                        }
+
+                        switch (vt.Kind)
+                        {
+                            case TsTokenKind.OpenParen: vParen++; break;
+                            case TsTokenKind.CloseParen: if (vParen > 0) vParen--; break;
+                            case TsTokenKind.OpenBrace: vBrace++; break;
+                            case TsTokenKind.CloseBrace: if (vBrace > 0) vBrace--; break;
+                            case TsTokenKind.OpenBracket: vBracket++; break;
+                            case TsTokenKind.CloseBracket: if (vBracket > 0) vBracket--; break;
+                            case TsTokenKind.LessThan: vAngle++; break;
+                            case TsTokenKind.GreaterThan: if (vAngle > 0) vAngle--; break;
+                        }
+
+                        valueTokens.Add(vt);
+                        j++;
+                    }
+
+                    return valueTokens.Count > 0;
+                }
+            }
+
+            switch (tok.Kind)
+            {
+                case TsTokenKind.OpenBrace: brace++; break;
+                case TsTokenKind.CloseBrace: if (brace > 0) brace--; break;
+                case TsTokenKind.OpenBracket: bracket++; break;
+                case TsTokenKind.CloseBracket: if (bracket > 0) bracket--; break;
+                case TsTokenKind.OpenParen: paren++; break;
+                case TsTokenKind.CloseParen: if (paren > 0) paren--; break;
+                case TsTokenKind.LessThan: angle++; break;
+                case TsTokenKind.GreaterThan: if (angle > 0) angle--; break;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<TsToken> ExpandGenericTypeAlias(
+        TsTypeAliasDef aliasDef,
+        IReadOnlyList<List<TsToken>> typeArgs)
+    {
+        if (aliasDef.TypeParams.Count == 0)
+        {
+            return aliasDef.Tokens;
+        }
+
+        var subst = new Dictionary<string, IReadOnlyList<TsToken>>(StringComparer.Ordinal);
+        for (var i = 0; i < aliasDef.TypeParams.Count; i++)
+        {
+            if (i < typeArgs.Count && typeArgs[i].Count > 0)
+            {
+                subst[aliasDef.TypeParams[i]] = typeArgs[i];
+            }
+        }
+
+        var result = new List<TsToken>(aliasDef.Tokens.Count);
+        for (var i = 0; i < aliasDef.Tokens.Count; i++)
+        {
+            var tok = aliasDef.Tokens[i];
+            var prevIsDot = i > 0 && aliasDef.Tokens[i - 1].Kind == TsTokenKind.Dot;
+            if (!prevIsDot &&
+                tok.Kind == TsTokenKind.Identifier &&
+                subst.TryGetValue(tok.Text, out var replacement))
+            {
+                if (replacement.Count > 1)
+                {
+                    result.Add(new TsToken(TsTokenKind.OpenParen, "(", "(", tok.Line, tok.Column));
+                    result.AddRange(replacement);
+                    result.Add(new TsToken(TsTokenKind.CloseParen, ")", ")", tok.Line, tok.Column));
+                }
+                else
+                {
+                    result.AddRange(replacement);
+                }
+            }
+            else
+            {
+                result.Add(tok);
+            }
+        }
+
+        return result;
+    }
+
     private static ClassifiedType ResolveNamedTsType(
         string name,
-        IReadOnlyDictionary<string, List<TsToken>> typeAliases,
+        IReadOnlyDictionary<string, TsTypeAliasDef> typeAliases,
         IReadOnlyDictionary<string, SemanticKind> enumKinds,
-        HashSet<string> visitedAliases)
+        HashSet<string> visitedAliases,
+        int depth)
     {
         if (enumKinds.TryGetValue(name, out var enumKind))
         {
             return new ClassifiedType(enumKind, name);
         }
 
-        if (typeAliases.TryGetValue(name, out var aliasTokens) && visitedAliases.Add(name))
+        if (typeAliases.TryGetValue(name, out var aliasDef) && visitedAliases.Add(name))
         {
-            return ClassifyTsType(aliasTokens, typeAliases, enumKinds, visitedAliases);
+            try
+            {
+                return ClassifyTsType(aliasDef.Tokens, typeAliases, enumKinds, visitedAliases, depth + 1);
+            }
+            finally
+            {
+                visitedAliases.Remove(name);
+            }
         }
 
         return new ClassifiedType(SemanticKind.Object, name);
@@ -1069,8 +1608,7 @@ public sealed class CrossStackContractUnifier
 
     private static bool AreTypesCompatible(ClassifiedType cs, ClassifiedType ts)
     {
-        if (cs.Kind is SemanticKind.Any or SemanticKind.Unknown ||
-            ts.Kind is SemanticKind.Any or SemanticKind.Unknown)
+        if (cs.Kind == SemanticKind.Any || ts.Kind == SemanticKind.Any)
         {
             return true;
         }
@@ -1079,6 +1617,21 @@ public sealed class CrossStackContractUnifier
         {
             // Every non-null union branch should be compatible with C# type
             return ts.UnionMembers.All(m => AreTypesCompatible(cs, m));
+        }
+
+        if (cs.Kind == SemanticKind.Unknown)
+        {
+            return ts.Kind is SemanticKind.Unknown or SemanticKind.Object;
+        }
+
+        if (ts.Kind == SemanticKind.Unknown)
+        {
+            return cs.Kind is SemanticKind.Unknown or SemanticKind.Object;
+        }
+
+        if (cs.Kind == SemanticKind.Enum)
+        {
+            return ts.Kind is SemanticKind.Enum or SemanticKind.Number or SemanticKind.String;
         }
 
         if (cs.Kind == SemanticKind.Array && ts.Kind == SemanticKind.Array)
@@ -1105,18 +1658,34 @@ public sealed class CrossStackContractUnifier
             return cs.Kind is SemanticKind.Date or SemanticKind.String;
         }
 
+        if (cs.Kind == SemanticKind.Dictionary && ts.Kind == SemanticKind.Dictionary)
+        {
+            if (cs.ElementType is not null && ts.ElementType is not null)
+            {
+                return AreTypesCompatible(cs.ElementType, ts.ElementType);
+            }
+            return true;
+        }
+
         if (cs.Kind == SemanticKind.Dictionary)
         {
-            return ts.Kind is SemanticKind.Dictionary or SemanticKind.Object;
+            return ts.Kind == SemanticKind.Object && ts.Name is null;
         }
 
         if (ts.Kind == SemanticKind.Dictionary)
         {
-            return cs.Kind is SemanticKind.Dictionary or SemanticKind.Object;
+            return cs.Kind == SemanticKind.Object && cs.Name is null;
         }
 
         if (cs.Kind == SemanticKind.Object && ts.Kind == SemanticKind.Object)
         {
+            if (!string.IsNullOrWhiteSpace(cs.Name) && !string.IsNullOrWhiteSpace(ts.Name))
+            {
+                return string.Equals(
+                    NormalizeContractName(cs.Name),
+                    NormalizeContractName(ts.Name),
+                    StringComparison.OrdinalIgnoreCase);
+            }
             return true;
         }
 
@@ -1166,6 +1735,7 @@ public sealed class CrossStackContractUnifier
         Slash,
         Percent,
         RegexLiteral,
+        IncrementDecrement,
         Operator,
         EndOfFile
     }
@@ -1179,10 +1749,25 @@ public sealed class CrossStackContractUnifier
 
     private sealed class TsLexer
     {
+        private enum JsxMode
+        {
+            TagAttrs,
+            Children,
+            ExprBrace
+        }
+
+        private sealed class JsxFrame
+        {
+            public JsxMode Mode;
+            public int BraceDepth;
+            public int GenericAngleDepth;
+        }
+
         private readonly string _src;
         private readonly int _len;
         private readonly bool _isTsx;
         private readonly Stack<int> _templateBraceStack = new();
+        private readonly Stack<JsxFrame> _jsxStack = new();
         private int _pos;
         private int _line = 1;
         private int _col = 1;
@@ -1202,6 +1787,15 @@ public sealed class CrossStackContractUnifier
 
             while (!IsAtEnd)
             {
+                if (_isTsx && _jsxStack.Count > 0 && _jsxStack.Peek().Mode == JsxMode.Children)
+                {
+                    if (!TryAdvanceJsxChild(tokens))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 SkipWhitespaceAndComments();
                 if (IsAtEnd)
                 {
@@ -1216,6 +1810,70 @@ public sealed class CrossStackContractUnifier
 
             tokens.Add(new TsToken(TsTokenKind.EndOfFile, string.Empty, string.Empty, _line, _col));
             return tokens;
+        }
+
+        private bool TryAdvanceJsxChild(List<TsToken> tokens)
+        {
+            while (!IsAtEnd && Peek() != '<' && Peek() != '{')
+            {
+                Advance();
+            }
+
+            if (IsAtEnd)
+            {
+                return false;
+            }
+
+            if (Peek() == '{')
+            {
+                var startLine = _line;
+                var startCol = _col;
+                Advance();
+                _jsxStack.Push(new JsxFrame { Mode = JsxMode.ExprBrace, BraceDepth = 1 });
+                var openBrace = new TsToken(TsTokenKind.OpenBrace, "{", "{", startLine, startCol);
+                tokens.Add(openBrace);
+                _prevKind = openBrace.Kind;
+                _prevText = openBrace.Text;
+                return true;
+            }
+
+            // Peek() == '<'
+            if (Peek(1) == '/')
+            {
+                Advance(); // <
+                Advance(); // /
+                while (!IsAtEnd && Peek() != '>')
+                {
+                    Advance();
+                }
+                if (Peek() == '>')
+                {
+                    Advance();
+                }
+                if (_jsxStack.Count > 0 && _jsxStack.Peek().Mode == JsxMode.Children)
+                {
+                    _jsxStack.Pop();
+                }
+                _prevKind = TsTokenKind.GreaterThan;
+                _prevText = ">";
+                return true;
+            }
+
+            if (IsIdentifierStart(Peek(1)) || Peek(1) == '>')
+            {
+                var startLine = _line;
+                var startCol = _col;
+                Advance(); // <
+                _jsxStack.Push(new JsxFrame { Mode = JsxMode.TagAttrs });
+                var ltTok = new TsToken(TsTokenKind.LessThan, "<", "<", startLine, startCol);
+                tokens.Add(ltTok);
+                _prevKind = ltTok.Kind;
+                _prevText = ltTok.Text;
+                return true;
+            }
+
+            Advance();
+            return true;
         }
 
         private bool IsAtEnd => _pos >= _len;
@@ -1332,8 +1990,74 @@ public sealed class CrossStackContractUnifier
                 {
                     _templateBraceStack.Push(_templateBraceStack.Pop() + 1);
                 }
+                else if (_isTsx && _jsxStack.Count > 0)
+                {
+                    var top = _jsxStack.Peek();
+                    if (top.Mode == JsxMode.TagAttrs)
+                    {
+                        _jsxStack.Push(new JsxFrame { Mode = JsxMode.ExprBrace, BraceDepth = 1 });
+                    }
+                    else if (top.Mode == JsxMode.ExprBrace)
+                    {
+                        top.BraceDepth++;
+                    }
+                }
                 Advance();
                 return new TsToken(TsTokenKind.OpenBrace, "{", "{", startLine, startCol);
+            }
+
+            if (ch == '}' && _isTsx && _jsxStack.Count > 0 && _jsxStack.Peek().Mode == JsxMode.ExprBrace)
+            {
+                var top = _jsxStack.Peek();
+                top.BraceDepth--;
+                if (top.BraceDepth == 0)
+                {
+                    _jsxStack.Pop();
+                }
+                Advance();
+                return new TsToken(TsTokenKind.CloseBrace, "}", "}", startLine, startCol);
+            }
+
+            if (_isTsx && _jsxStack.Count > 0 && _jsxStack.Peek().Mode == JsxMode.TagAttrs)
+            {
+                var topFrame = _jsxStack.Peek();
+                if (ch == '<')
+                {
+                    topFrame.GenericAngleDepth++;
+                    Advance();
+                    return new TsToken(TsTokenKind.LessThan, "<", "<", startLine, startCol);
+                }
+
+                if (ch == '/' && Peek(1) == '>' && topFrame.GenericAngleDepth == 0)
+                {
+                    Advance();
+                    Advance();
+                    _jsxStack.Pop();
+                    return new TsToken(TsTokenKind.GreaterThan, "/>", "/>", startLine, startCol);
+                }
+
+                if (ch == '>')
+                {
+                    Advance();
+                    if (topFrame.GenericAngleDepth > 0)
+                    {
+                        topFrame.GenericAngleDepth--;
+                    }
+                    else
+                    {
+                        topFrame.Mode = JsxMode.Children;
+                    }
+                    return new TsToken(TsTokenKind.GreaterThan, ">", ">", startLine, startCol);
+                }
+            }
+
+            if (_isTsx && ch == '<' && (_jsxStack.Count == 0 || _jsxStack.Peek().Mode == JsxMode.ExprBrace) &&
+                CanStartJsxElement() && (IsIdentifierStart(Peek(1)) || Peek(1) == '>') &&
+                !LooksLikeTsGenericParameterList())
+            {
+                Advance();
+                _jsxStack.Push(new JsxFrame { Mode = JsxMode.TagAttrs });
+                return new TsToken(TsTokenKind.LessThan, "<", "<", startLine, startCol);
             }
 
             if (ch == '/' && CanStartRegex() && TryScanRegexLiteral(startLine, startCol, out var regexTok))
@@ -1352,6 +2076,129 @@ public sealed class CrossStackContractUnifier
             }
 
             return ScanPunctuationOrOperator(startLine, startCol);
+        }
+
+        private bool CanStartJsxElement()
+        {
+            if (_prevKind is null)
+            {
+                return true;
+            }
+
+            return _prevKind switch
+            {
+                TsTokenKind.OpenParen or TsTokenKind.OpenBrace or TsTokenKind.OpenBracket or
+                TsTokenKind.Comma or TsTokenKind.Semicolon or TsTokenKind.Colon or
+                TsTokenKind.Equals or TsTokenKind.Arrow or TsTokenKind.Question or
+                TsTokenKind.Pipe or TsTokenKind.Ampersand or TsTokenKind.Bang or
+                TsTokenKind.Operator => true,
+                TsTokenKind.Identifier => _prevText is "return" or "await" or "yield" or "case" or "else" or "typeof",
+                _ => false
+            };
+        }
+
+        private bool LooksLikeTsGenericParameterList()
+        {
+            var i = _pos + 1;
+            while (i < _len && char.IsWhiteSpace(_src[i])) i++;
+            if (i >= _len || !IsIdentifierStart(_src[i]))
+            {
+                return false;
+            }
+
+            while (i < _len && IsIdentifierPart(_src[i])) i++;
+            while (i < _len && char.IsWhiteSpace(_src[i])) i++;
+            if (i >= _len)
+            {
+                return false;
+            }
+
+            if (_src[i] == ',')
+            {
+                return true;
+            }
+
+            if (i + 7 < _len &&
+                _src.AsSpan(i, 7).SequenceEqual("extends") &&
+                !IsIdentifierPart(_src[i + 7]) &&
+                _src[i + 7] != '=' &&
+                _src[i + 7] != '>' &&
+                _src[i + 7] != '/')
+            {
+                return true;
+            }
+
+            if (_src[i] == '=')
+            {
+                var j = i + 1;
+                while (j < _len && char.IsWhiteSpace(_src[j])) j++;
+                if (j < _len && _src[j] is not ('"' or '\'' or '{'))
+                {
+                    return true;
+                }
+            }
+
+            if (_src[i] == '>')
+            {
+                var j = i + 1;
+                while (j < _len && char.IsWhiteSpace(_src[j])) j++;
+                if (j < _len && _src[j] == '(')
+                {
+                    var depth = 1;
+                    var k = j + 1;
+                    while (k < _len && depth > 0)
+                    {
+                        var c = _src[k];
+                        if (c is '\'' or '"' or '`')
+                        {
+                            var quote = c;
+                            k++;
+                            while (k < _len)
+                            {
+                                if (_src[k] == '\\')
+                                {
+                                    k += 2;
+                                    continue;
+                                }
+                                if (_src[k] == quote)
+                                {
+                                    k++;
+                                    break;
+                                }
+                                k++;
+                            }
+                            continue;
+                        }
+                        if (c == '/' && k + 1 < _len && _src[k + 1] == '/')
+                        {
+                            k += 2;
+                            while (k < _len && _src[k] != '\n') k++;
+                            continue;
+                        }
+                        if (c == '/' && k + 1 < _len && _src[k + 1] == '*')
+                        {
+                            k += 2;
+                            while (k + 1 < _len && !(_src[k] == '*' && _src[k + 1] == '/')) k++;
+                            k += 2;
+                            continue;
+                        }
+                        if (c == '(') depth++;
+                        else if (c == ')') depth--;
+                        k++;
+                    }
+
+                    if (depth == 0)
+                    {
+                        while (k < _len && char.IsWhiteSpace(_src[k])) k++;
+                        if (k < _len && (_src[k] == ':' || (k + 1 < _len && _src[k] == '=' && _src[k + 1] == '>')))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
         }
 
         private bool CanStartRegex()
@@ -1711,6 +2558,13 @@ public sealed class CrossStackContractUnifier
                 return new TsToken(TsTokenKind.Operator, two, two, startLine, startCol);
             }
 
+            if ((c == '+' && next == '+') || (c == '-' && next == '-'))
+            {
+                var two = _src.Substring(_pos, 2);
+                Advance(); Advance();
+                return new TsToken(TsTokenKind.IncrementDecrement, two, two, startLine, startCol);
+            }
+
             Advance();
             var s = c.ToString();
             var kind = c switch
@@ -1761,12 +2615,17 @@ public sealed class CrossStackContractUnifier
 
     private sealed record ParsedTsInterface(
         TsInterfaceInfo Interface,
-        List<ParsedTsProperty> Properties);
+        List<ParsedTsProperty> Properties,
+        List<string> BaseNames);
+
+    private sealed record TsTypeAliasDef(
+        List<string> TypeParams,
+        List<TsToken> Tokens);
 
     private sealed record TsFileParseResult(
         List<ParsedTsInterface> Interfaces,
         List<TsApiCallSite> ApiCalls,
-        Dictionary<string, List<TsToken>> TypeAliases,
+        Dictionary<string, TsTypeAliasDef> TypeAliases,
         Dictionary<string, SemanticKind> EnumKinds);
 
     private sealed class TsFileAnalyzer
@@ -1778,9 +2637,10 @@ public sealed class CrossStackContractUnifier
 
         private readonly List<ParsedTsInterface> _interfaces = [];
         private readonly List<TsApiCallSite> _apiCalls = [];
-        private readonly Dictionary<string, List<TsToken>> _typeAliases = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, TsTypeAliasDef> _typeAliases = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SemanticKind> _enumKinds = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _knownStringVars = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _nonHttpVars = new(StringComparer.Ordinal);
 
         public TsFileAnalyzer(string filePath, IReadOnlyList<TsToken> tokens, string[] lines)
         {
@@ -1813,50 +2673,255 @@ public sealed class CrossStackContractUnifier
 
         private void ParseBlock(bool stopAtCloseBrace, string? enclosingReturnType)
         {
+            var savedVars = new Dictionary<string, string>(_knownStringVars, StringComparer.Ordinal);
+            var savedNonHttp = new HashSet<string>(_nonHttpVars, StringComparer.Ordinal);
             var braceDepth = 0;
 
-            while (!IsAtEnd)
+            try
             {
-                if (stopAtCloseBrace && Current.Kind == TsTokenKind.CloseBrace && braceDepth == 0)
+                while (!IsAtEnd)
                 {
+                    if (stopAtCloseBrace && Current.Kind == TsTokenKind.CloseBrace && braceDepth == 0)
+                    {
+                        _pos++;
+                        return;
+                    }
+
+                    // Defense-in-depth recovery if an earlier malformed/JSX snippet left braceDepth > 0
+                    if (!stopAtCloseBrace && braceDepth > 0 &&
+                        Current.Kind == TsTokenKind.Identifier && Current.Text == "export" &&
+                        Peek(1).Kind == TsTokenKind.Identifier &&
+                        Peek(1).Text is "interface" or "type" or "enum" or "namespace" or "declare")
+                    {
+                        braceDepth = 0;
+                    }
+
+                    // Top-level or namespace-level declarations (when braceDepth == 0)
+                    if (braceDepth == 0 && TryParseNamespaceOrModuleDeclaration(enclosingReturnType))
+                    {
+                        continue;
+                    }
+
+                    if (braceDepth == 0 && TryParseTypeDeclaration())
+                    {
+                        continue;
+                    }
+
+                    // Function declaration: [export] [async] function name(...) [: Promise<T>] { ... }
+                    if (TryParseFunctionDeclaration())
+                    {
+                        continue;
+                    }
+
+                    // Class/object-literal method declaration: [async] name(...) [: Promise<T>] { ... }
+                    if (TryParseMethodDeclaration(enclosingReturnType))
+                    {
+                        continue;
+                    }
+
+                    // Variable declaration: const foo = ... (track string URLs, arrow functions, typed response variables)
+                    if (TryParseVariableStatement(enclosingReturnType))
+                    {
+                        continue;
+                    }
+
+                    // Method/Call expression: fetch(...) or client.get(...)
+                    if (TryParseHttpCallExpression(enclosingReturnType, expectedFromAssignment: null))
+                    {
+                        continue;
+                    }
+
+                    if (Current.Kind == TsTokenKind.OpenBrace)
+                    {
+                        braceDepth++;
+                    }
+                    else if (Current.Kind == TsTokenKind.CloseBrace && braceDepth > 0)
+                    {
+                        braceDepth--;
+                    }
+
                     _pos++;
-                    return;
                 }
-
-                // Top-level or namespace-level declarations (when braceDepth == 0)
-                if (braceDepth == 0 && TryParseTypeDeclaration())
+            }
+            finally
+            {
+                _knownStringVars.Clear();
+                foreach (var kv in savedVars)
                 {
-                    continue;
+                    _knownStringVars[kv.Key] = kv.Value;
                 }
-
-                // Function declaration: [export] [async] function name(...) [: Promise<T>] { ... }
-                if (TryParseFunctionDeclaration())
+                _nonHttpVars.Clear();
+                foreach (var name in savedNonHttp)
                 {
-                    continue;
+                    _nonHttpVars.Add(name);
                 }
+            }
+        }
 
-                // Variable declaration: const foo = ... (track string URLs, arrow functions, typed response variables)
-                if (TryParseVariableStatement(enclosingReturnType))
-                {
-                    continue;
-                }
-
-                // Method/Call expression: fetch(...) or client.get(...)
-                if (TryParseHttpCallExpression(enclosingReturnType, expectedFromAssignment: null))
-                {
-                    continue;
-                }
-
-                if (Current.Kind == TsTokenKind.OpenBrace)
-                {
-                    braceDepth++;
-                }
-                else if (Current.Kind == TsTokenKind.CloseBrace && braceDepth > 0)
-                {
-                    braceDepth--;
-                }
-
+        private bool TryParseNamespaceOrModuleDeclaration(string? enclosingReturnType)
+        {
+            var saved = _pos;
+            while (Current.Kind == TsTokenKind.Identifier &&
+                   Current.Text is "export" or "declare")
+            {
                 _pos++;
+            }
+
+            if (Current.Kind != TsTokenKind.Identifier || Current.Text is not ("namespace" or "module"))
+            {
+                _pos = saved;
+                return false;
+            }
+
+            _pos++; // namespace / module
+            while (!IsAtEnd && Current.Kind != TsTokenKind.OpenBrace && Current.Kind != TsTokenKind.Semicolon)
+            {
+                _pos++;
+            }
+
+            if (Current.Kind == TsTokenKind.OpenBrace)
+            {
+                _pos++; // '{'
+                ParseBlock(stopAtCloseBrace: true, enclosingReturnType: enclosingReturnType);
+                return true;
+            }
+
+            _pos = saved;
+            return false;
+        }
+
+        private bool TryParseMethodDeclaration(string? outerReturnType)
+        {
+            var saved = _pos;
+            while (Current.Kind == TsTokenKind.Identifier &&
+                   Current.Text is "public" or "private" or "protected" or "static" or "readonly" or "override" or "async")
+            {
+                _pos++;
+            }
+
+            if (Current.Kind != TsTokenKind.Identifier ||
+                Current.Text is "if" or "for" or "while" or "switch" or "catch" or "with" or "return" or
+                    "throw" or "new" or "typeof" or "delete" or "await" or "import" or "export" or
+                    "function" or "class" or "interface" or "type" or "enum" or "namespace" or "declare" or
+                    "const" or "let" or "var" or "else" or "try" or "finally")
+            {
+                _pos = saved;
+                return false;
+            }
+
+            _pos++; // method name
+            SkipBalancedAngles();
+
+            if (Current.Kind != TsTokenKind.OpenParen)
+            {
+                _pos = saved;
+                return false;
+            }
+
+            var paramNames = ExtractParenParamNames();
+            SkipBalancedParens();
+
+            string? returnInterface = null;
+            if (Current.Kind == TsTokenKind.Colon)
+            {
+                _pos++;
+                var retTokens = CollectTypeAnnotationBeforeBraceOrArrow();
+                returnInterface = ExtractInterfaceNameFromTypeTokens(retTokens);
+            }
+
+            // Must be followed directly by '{' to distinguish method declarations from function calls
+            if (Current.Kind != TsTokenKind.OpenBrace)
+            {
+                _pos = saved;
+                return false;
+            }
+
+            _pos++; // '{'
+            var savedParams = RemoveShadowedParams(paramNames);
+            try
+            {
+                ParseBlock(stopAtCloseBrace: true, enclosingReturnType: returnInterface ?? outerReturnType);
+            }
+            finally
+            {
+                RestoreShadowedParams(savedParams);
+            }
+            return true;
+        }
+
+        private List<string> ExtractParenParamNames()
+        {
+            var names = new List<string>();
+            if (Current.Kind != TsTokenKind.OpenParen)
+            {
+                return names;
+            }
+
+            var idx = _pos + 1;
+            var paren = 1;
+            var angle = 0;
+            var brace = 0;
+            var bracket = 0;
+            var expectParam = true;
+
+            while (idx < _tokens.Count && paren > 0)
+            {
+                var t = _tokens[idx];
+                if (t.Kind == TsTokenKind.OpenParen) paren++;
+                else if (t.Kind == TsTokenKind.CloseParen) paren--;
+                else if (paren == 1 && angle == 0 && brace == 0 && bracket == 0)
+                {
+                    if (t.Kind == TsTokenKind.Comma)
+                    {
+                        expectParam = true;
+                    }
+                    else if (expectParam && t.Kind == TsTokenKind.Identifier &&
+                             t.Text is not ("public" or "private" or "protected" or "readonly"))
+                    {
+                        names.Add(t.Text);
+                        expectParam = false;
+                    }
+                    else if (t.Kind == TsTokenKind.Colon)
+                    {
+                        expectParam = false;
+                    }
+                }
+
+                switch (t.Kind)
+                {
+                    case TsTokenKind.LessThan: angle++; break;
+                    case TsTokenKind.GreaterThan: if (angle > 0) angle--; break;
+                    case TsTokenKind.OpenBrace: brace++; break;
+                    case TsTokenKind.CloseBrace: if (brace > 0) brace--; break;
+                    case TsTokenKind.OpenBracket: bracket++; break;
+                    case TsTokenKind.CloseBracket: if (bracket > 0) bracket--; break;
+                }
+
+                idx++;
+            }
+
+            return names;
+        }
+
+        private Dictionary<string, string?> RemoveShadowedParams(List<string> paramNames)
+        {
+            var saved = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var name in paramNames)
+            {
+                saved[name] = _knownStringVars.TryGetValue(name, out var val) ? val : null;
+                _knownStringVars.Remove(name);
+            }
+            return saved;
+        }
+
+        private void RestoreShadowedParams(Dictionary<string, string?> saved)
+        {
+            foreach (var (name, val) in saved)
+            {
+                if (val is not null)
+                {
+                    _knownStringVars[name] = val;
+                }
             }
         }
 
@@ -1885,7 +2950,42 @@ public sealed class CrossStackContractUnifier
 
                 SkipBalancedAngles();
 
-                // Skip 'extends A, B<C>' until '{'
+                var baseNames = new List<string>();
+                if (Current.Kind == TsTokenKind.Identifier && Current.Text == "extends")
+                {
+                    _pos++; // 'extends'
+                    var currentChain = new List<TsToken>();
+                    while (!IsAtEnd && Current.Kind != TsTokenKind.OpenBrace && Current.Kind != TsTokenKind.Semicolon)
+                    {
+                        if (Current.Kind == TsTokenKind.LessThan)
+                        {
+                            SkipBalancedAngles();
+                            continue;
+                        }
+
+                        if (Current.Kind == TsTokenKind.Comma)
+                        {
+                            if (currentChain.Count > 0)
+                            {
+                                baseNames.Add(currentChain[^1].Text);
+                                currentChain.Clear();
+                            }
+                            _pos++;
+                            continue;
+                        }
+
+                        if (Current.Kind == TsTokenKind.Identifier)
+                        {
+                            currentChain.Add(Current);
+                        }
+                        _pos++;
+                    }
+                    if (currentChain.Count > 0)
+                    {
+                        baseNames.Add(currentChain[^1].Text);
+                    }
+                }
+
                 while (!IsAtEnd && Current.Kind != TsTokenKind.OpenBrace && Current.Kind != TsTokenKind.Semicolon)
                 {
                     _pos++;
@@ -1899,7 +2999,7 @@ public sealed class CrossStackContractUnifier
                         _filePath,
                         declLine,
                         parsedProps.Select(p => p.Property).ToList());
-                    _interfaces.Add(new ParsedTsInterface(iface, parsedProps));
+                    _interfaces.Add(new ParsedTsInterface(iface, parsedProps, baseNames));
                     return true;
                 }
 
@@ -1920,7 +3020,7 @@ public sealed class CrossStackContractUnifier
                 var name = Current.Text;
                 _pos++;
 
-                SkipBalancedAngles();
+                var typeParams = ExtractTypeParamNames();
 
                 if (Current.Kind != TsTokenKind.Equals)
                 {
@@ -1930,18 +3030,33 @@ public sealed class CrossStackContractUnifier
                 _pos++; // consume '='
 
                 var rhsTokens = CollectStatementTypeTokens();
-                _typeAliases[name] = rhsTokens;
+                _typeAliases[name] = new TsTypeAliasDef(typeParams, rhsTokens);
 
-                if (TryExtractObjectBodyTokens(rhsTokens, out var bodyTokens))
+                if (TryExtractObjectBodyParts(rhsTokens, out var bodyTokenLists, out var baseNames))
                 {
-                    var bodyParser = new TsFileAnalyzer(_filePath, bodyTokens, _lines);
-                    var parsedProps = bodyParser.ParseObjectTypeBody();
-                    var iface = new TsInterfaceInfo(
-                        name,
-                        _filePath,
-                        declLine,
-                        parsedProps.Select(p => p.Property).ToList());
-                    _interfaces.Add(new ParsedTsInterface(iface, parsedProps));
+                    var parsedProps = new List<ParsedTsProperty>();
+                    var seenProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var bodyTokens in bodyTokenLists)
+                    {
+                        var bodyParser = new TsFileAnalyzer(_filePath, bodyTokens, _lines);
+                        foreach (var p in bodyParser.ParseObjectTypeBody())
+                        {
+                            if (seenProps.Add(p.Property.Name))
+                            {
+                                parsedProps.Add(p);
+                            }
+                        }
+                    }
+
+                    if (parsedProps.Count > 0 || baseNames.Count > 0)
+                    {
+                        var iface = new TsInterfaceInfo(
+                            name,
+                            _filePath,
+                            declLine,
+                            parsedProps.Select(p => p.Property).ToList());
+                        _interfaces.Add(new ParsedTsInterface(iface, parsedProps, baseNames));
+                    }
                 }
 
                 return true;
@@ -2056,18 +3171,32 @@ public sealed class CrossStackContractUnifier
             return collected;
         }
 
-        private static bool TryExtractObjectBodyTokens(
+        private static bool TryExtractObjectBodyParts(
             List<TsToken> rhsTokens,
-            out List<TsToken> bodyTokens)
+            out List<List<TsToken>> bodyTokenLists,
+            out List<string> baseNames)
         {
-            bodyTokens = [];
+            bodyTokenLists = [];
+            baseNames = [];
             if (rhsTokens.Count == 0)
             {
                 return false;
             }
 
-            // Look for direct `{ ... }`, parenthesized `({ ... })`, `Readonly<{ ... }>`, or intersection `Base & { ... }`
-            var parts = SplitTopLevel(rhsTokens, TsTokenKind.Ampersand);
+            // First handle union aliases like `{ id: number } | null`
+            var unionParts = SplitTopLevel(rhsTokens, TsTokenKind.Pipe);
+            var nonNullBranches = unionParts
+                .Where(p =>
+                {
+                    var u = UnwrapOuterParens(p);
+                    return !(u.Count == 1 && u[0].Text is "null" or "undefined" or "void");
+                })
+                .ToList();
+
+            var candidateTokens = nonNullBranches.Count == 1 ? nonNullBranches[0] : rhsTokens;
+
+            // Look for `{ ... }`, `({ ... })`, `Readonly<{ ... }>`, and named bases in `Base & { ... }`
+            var parts = SplitTopLevel(candidateTokens, TsTokenKind.Ampersand);
             foreach (var part in parts)
             {
                 var unwrapped = UnwrapOuterParens(part);
@@ -2075,8 +3204,8 @@ public sealed class CrossStackContractUnifier
                     unwrapped[0].Kind == TsTokenKind.OpenBrace &&
                     unwrapped[^1].Kind == TsTokenKind.CloseBrace)
                 {
-                    bodyTokens = [.. unwrapped, new TsToken(TsTokenKind.EndOfFile, "", "", unwrapped[^1].Line, 1)];
-                    return true;
+                    bodyTokenLists.Add([.. unwrapped, new TsToken(TsTokenKind.EndOfFile, "", "", unwrapped[^1].Line, 1)]);
+                    continue;
                 }
 
                 if (unwrapped.Count >= 5 &&
@@ -2090,13 +3219,18 @@ public sealed class CrossStackContractUnifier
                         inner[0].Kind == TsTokenKind.OpenBrace &&
                         inner[^1].Kind == TsTokenKind.CloseBrace)
                     {
-                        bodyTokens = [.. inner, new TsToken(TsTokenKind.EndOfFile, "", "", inner[^1].Line, 1)];
-                        return true;
+                        bodyTokenLists.Add([.. inner, new TsToken(TsTokenKind.EndOfFile, "", "", inner[^1].Line, 1)]);
+                        continue;
                     }
+                }
+
+                if (unwrapped.Count >= 1 && IsDottedIdentifierPrefix(unwrapped, unwrapped.Count))
+                {
+                    baseNames.Add(unwrapped[^1].Text);
                 }
             }
 
-            return false;
+            return bodyTokenLists.Count > 0 || (parts.Count > 1 && baseNames.Count > 0);
         }
 
         private List<ParsedTsProperty> ParseObjectTypeBody()
@@ -2316,6 +3450,106 @@ public sealed class CrossStackContractUnifier
             return false;
         }
 
+        public static bool CheckAllowsNullWithAliases(
+            IReadOnlyList<TsToken> tokens,
+            IReadOnlyDictionary<string, TsTypeAliasDef> typeAliases,
+            HashSet<string> visited,
+            int depth = 0)
+        {
+            if (depth > 16)
+            {
+                return false;
+            }
+
+            var unwrapped = UnwrapOuterParens(tokens);
+            var unionParts = SplitTopLevel(unwrapped, TsTokenKind.Pipe);
+            foreach (var part in unionParts)
+            {
+                var inner = UnwrapOuterParens(part);
+                if (inner.Count == 1)
+                {
+                    var txt = inner[0].Text;
+                    if (txt is "null" or "undefined")
+                    {
+                        return true;
+                    }
+
+                    if (typeAliases.TryGetValue(txt, out var aliasDef) && visited.Add(txt))
+                    {
+                        try
+                        {
+                            if (CheckAllowsNullWithAliases(aliasDef.Tokens, typeAliases, visited, depth + 1))
+                            {
+                                return true;
+                            }
+                        }
+                        finally
+                        {
+                            visited.Remove(txt);
+                        }
+                    }
+                    continue;
+                }
+
+                // Generic type alias: e.g. Maybe<number>, Ns.Maybe<number>, Readonly<Maybe<number>>
+                if (inner.Count >= 4 && inner[^1].Kind == TsTokenKind.GreaterThan)
+                {
+                    var ltIdx = -1;
+                    var angleDepth = 0;
+                    for (var i = inner.Count - 1; i >= 0; i--)
+                    {
+                        if (inner[i].Kind == TsTokenKind.GreaterThan) angleDepth++;
+                        else if (inner[i].Kind == TsTokenKind.LessThan)
+                        {
+                            angleDepth--;
+                            if (angleDepth == 0)
+                            {
+                                ltIdx = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (ltIdx >= 1 && inner.Count - 1 > ltIdx + 1 && IsDottedIdentifierPrefix(inner, ltIdx))
+                    {
+                        var aliasName = inner[ltIdx - 1].Text;
+                        var argSlice = inner.GetRange(ltIdx + 1, inner.Count - 1 - (ltIdx + 1));
+                        if (aliasName is "Readonly" or "Partial" or "Required")
+                        {
+                            if (CheckAllowsNullWithAliases(argSlice, typeAliases, visited, depth + 1))
+                            {
+                                return true;
+                            }
+                        }
+                        else if (typeAliases.TryGetValue(aliasName, out var aliasDef))
+                        {
+                            var typeArgs = SplitTopLevel(argSlice, TsTokenKind.Comma);
+                            var cycleKey = $"{aliasName}<{string.Join(",", typeArgs.Select(FormatTypeTokensPublic))}>";
+                            if (visited.Add(cycleKey))
+                            {
+                                try
+                                {
+                                    var expanded = ExpandGenericTypeAlias(aliasDef, typeArgs);
+                                    if (CheckAllowsNullWithAliases(expanded, typeAliases, visited, depth + 1))
+                                    {
+                                        return true;
+                                    }
+                                }
+                                finally
+                                {
+                                    visited.Remove(cycleKey);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        public static string FormatTypeTokensPublic(IReadOnlyList<TsToken> tokens) => FormatTypeTokens(tokens);
+
         private static string FormatTypeTokens(IReadOnlyList<TsToken> tokens)
         {
             if (tokens.Count == 0)
@@ -2390,6 +3624,7 @@ public sealed class CrossStackContractUnifier
                 return false;
             }
 
+            var paramNames = ExtractParenParamNames();
             SkipBalancedParens();
 
             string? returnInterface = null;
@@ -2403,7 +3638,15 @@ public sealed class CrossStackContractUnifier
             if (Current.Kind == TsTokenKind.OpenBrace)
             {
                 _pos++; // enter body
-                ParseBlock(stopAtCloseBrace: true, enclosingReturnType: returnInterface);
+                var savedParams = RemoveShadowedParams(paramNames);
+                try
+                {
+                    ParseBlock(stopAtCloseBrace: true, enclosingReturnType: returnInterface);
+                }
+                finally
+                {
+                    RestoreShadowedParams(savedParams);
+                }
                 return true;
             }
 
@@ -2432,6 +3675,10 @@ public sealed class CrossStackContractUnifier
                 _pos++;
                 var typeTokens = CollectTypeBeforeEqualsOrSemicolon();
                 varTypeName = ExtractInterfaceNameFromTypeTokens(typeTokens);
+                if (typeTokens.Count > 0 && NonHttpTypeNames.Contains(typeTokens[0].Text))
+                {
+                    _nonHttpVars.Add(varName);
+                }
             }
 
             if (Current.Kind != TsTokenKind.Equals)
@@ -2440,6 +3687,12 @@ public sealed class CrossStackContractUnifier
             }
 
             _pos++; // '='
+
+            if (Current.Kind == TsTokenKind.Identifier && Current.Text == "new" &&
+                Peek(1).Kind == TsTokenKind.Identifier && NonHttpTypeNames.Contains(Peek(1).Text))
+            {
+                _nonHttpVars.Add(varName);
+            }
 
             // Check arrow function initializer: const fetchFoo = async (...): Promise<Foo> => { ... }
             var arrowSaved = _pos;
@@ -2453,6 +3706,15 @@ public sealed class CrossStackContractUnifier
             if (TryExtractStaticOrTemplateUrl(out var resolvedUrl, stopOnCall: true))
             {
                 _knownStringVars[varName] = resolvedUrl;
+                if (Current.Kind == TsTokenKind.Semicolon)
+                {
+                    _pos++;
+                    return true;
+                }
+                if (Current.Kind != TsTokenKind.Comma)
+                {
+                    return true;
+                }
             }
 
             // Also scan the initializer expression for HTTP calls with varTypeName as fallback expected type!
@@ -2501,12 +3763,15 @@ public sealed class CrossStackContractUnifier
 
             SkipBalancedAngles();
 
+            var paramNames = new List<string>();
             if (Current.Kind == TsTokenKind.OpenParen)
             {
+                paramNames = ExtractParenParamNames();
                 SkipBalancedParens();
             }
             else if (Current.Kind == TsTokenKind.Identifier)
             {
+                paramNames.Add(Current.Text);
                 _pos++;
             }
             else
@@ -2531,23 +3796,50 @@ public sealed class CrossStackContractUnifier
 
             _pos++; // '=>'
             var effectiveReturn = returnInterface ?? outerReturnType;
-
-            if (Current.Kind == TsTokenKind.OpenBrace)
+            var savedParams = RemoveShadowedParams(paramNames);
+            try
             {
-                _pos++;
-                ParseBlock(stopAtCloseBrace: true, enclosingReturnType: effectiveReturn);
+                if (Current.Kind == TsTokenKind.OpenBrace)
+                {
+                    _pos++;
+                    ParseBlock(stopAtCloseBrace: true, enclosingReturnType: effectiveReturn);
+                    return true;
+                }
+
+                ScanInitializerExpressionForCalls(effectiveReturn, stopOnComma: true);
+                return true;
+            }
+            finally
+            {
+                RestoreShadowedParams(savedParams);
+            }
+        }
+
+        private bool TryParseObjectPropertyArrow(string? outerReturnType)
+        {
+            var saved = _pos;
+            if (Current.Kind is not (TsTokenKind.Identifier or TsTokenKind.StringLiteral) ||
+                Peek(1).Kind != TsTokenKind.Colon)
+            {
+                return false;
+            }
+
+            _pos += 2; // propName :
+            if (TryParseArrowFunctionInitializer(outerReturnType))
+            {
                 return true;
             }
 
-            ScanInitializerExpressionForCalls(effectiveReturn);
-            return true;
+            _pos = saved;
+            return false;
         }
 
-        private void ScanInitializerExpressionForCalls(string? expectedReturnType)
+        private void ScanInitializerExpressionForCalls(string? expectedReturnType, bool stopOnComma = false)
         {
             var paren = 0;
             var brace = 0;
             var bracket = 0;
+            TsToken? prevTok = null;
 
             while (!IsAtEnd)
             {
@@ -2558,8 +3850,25 @@ public sealed class CrossStackContractUnifier
                     return;
                 }
 
+                if (depthZero && stopOnComma && Current.Kind == TsTokenKind.Comma)
+                {
+                    return;
+                }
+
+                if (depthZero && prevTok is not null && IsAsiBoundary(prevTok, Current))
+                {
+                    return;
+                }
+
+                if (brace > 0 && (TryParseObjectPropertyArrow(expectedReturnType) || TryParseMethodDeclaration(expectedReturnType)))
+                {
+                    prevTok = _pos > 0 ? _tokens[_pos - 1] : null;
+                    continue;
+                }
+
                 if (TryParseHttpCallExpression(expectedReturnType, expectedFromAssignment: expectedReturnType))
                 {
+                    prevTok = _pos > 0 ? _tokens[_pos - 1] : null;
                     continue;
                 }
 
@@ -2573,8 +3882,47 @@ public sealed class CrossStackContractUnifier
                     case TsTokenKind.CloseBracket: if (bracket > 0) bracket--; break;
                 }
 
+                prevTok = Current;
                 _pos++;
             }
+        }
+
+        private static bool IsAsiBoundary(TsToken prev, TsToken next)
+        {
+            if (next.Line <= prev.Line)
+            {
+                return false;
+            }
+
+            if (next.Kind == TsTokenKind.Identifier &&
+                next.Text is "const" or "let" or "var" or "function" or "class" or
+                    "interface" or "type" or "enum" or "export" or "import" or
+                    "return" or "throw" or "if" or "else" or "for" or "while" or
+                    "do" or "switch" or "try" or "catch" or "finally" or "break" or
+                    "continue" or "namespace" or "declare")
+            {
+                return true;
+            }
+
+            var prevEndedExpr = prev.Kind is TsTokenKind.Identifier or TsTokenKind.StringLiteral or
+                TsTokenKind.NumberLiteral or TsTokenKind.TemplateNoSub or TsTokenKind.TemplateTail or
+                TsTokenKind.CloseParen or TsTokenKind.CloseBracket or TsTokenKind.IncrementDecrement;
+            if (!prevEndedExpr)
+            {
+                return false;
+            }
+
+            if (next.Kind is TsTokenKind.Dot or TsTokenKind.QuestionDot or TsTokenKind.Plus or
+                TsTokenKind.Minus or TsTokenKind.Star or TsTokenKind.Slash or TsTokenKind.Percent or
+                TsTokenKind.Comma or TsTokenKind.Colon or TsTokenKind.Pipe or TsTokenKind.Ampersand or
+                TsTokenKind.Operator or TsTokenKind.Arrow or TsTokenKind.OpenParen or TsTokenKind.OpenBracket or
+                TsTokenKind.Question ||
+                (next.Kind == TsTokenKind.Identifier && next.Text == "as"))
+            {
+                return false;
+            }
+
+            return true;
         }
 
         private bool TryParseHttpCallExpression(string? enclosingReturnType, string? expectedFromAssignment)
@@ -2669,11 +4017,19 @@ public sealed class CrossStackContractUnifier
 
                         if (TryResolveUrlArgument(args[0], out var urlRoute))
                         {
-                            var looksLikeHttp = HttpClientObjectNames.Contains(receiverName) ||
-                                                urlRoute.StartsWith('/') ||
-                                                args[0].Any(t => t.Value.Contains("http://", StringComparison.OrdinalIgnoreCase) ||
-                                                                 t.Value.Contains("https://", StringComparison.OrdinalIgnoreCase) ||
-                                                                 t.Value.StartsWith('/'));
+                            var singleVarIsUrl = args[0].Count == 1 && args[0][0].Kind == TsTokenKind.Identifier &&
+                                                 _knownStringVars.TryGetValue(args[0][0].Text, out var knownUrl) &&
+                                                 (knownUrl.StartsWith('/') ||
+                                                  knownUrl.Contains("http://", StringComparison.OrdinalIgnoreCase) ||
+                                                  knownUrl.Contains("https://", StringComparison.OrdinalIgnoreCase));
+                            var isNonHttpReceiver = IsLikelyNonHttpReceiverName(receiverName) ||
+                                                    _nonHttpVars.Contains(receiverName);
+                            var looksLikeHttp = !isNonHttpReceiver &&
+                                                (HttpClientObjectNames.Contains(receiverName) ||
+                                                 singleVarIsUrl ||
+                                                 args[0].Any(t => t.Value.Contains("http://", StringComparison.OrdinalIgnoreCase) ||
+                                                                  t.Value.Contains("https://", StringComparison.OrdinalIgnoreCase) ||
+                                                                  t.Value.StartsWith('/')));
                             if (looksLikeHttp)
                             {
                                 normalizedRoute = urlRoute;
@@ -2722,7 +4078,8 @@ public sealed class CrossStackContractUnifier
                     if (args.Count > 0 && TryResolveUrlArgument(args[0], out var directUrl))
                     {
                         var method = args.Count > 1 ? ExtractMethodFromOptionsObject(args[1]) ?? "GET" : "GET";
-                        _apiCalls.Add(new TsApiCallSite(method, directUrl, explicitGeneric ?? expectedFromAssignment ?? enclosingReturnType, _filePath, callLine));
+                        var castType = TryPeekTrailingAsCast();
+                        _apiCalls.Add(new TsApiCallSite(method, directUrl, explicitGeneric ?? castType ?? expectedFromAssignment ?? enclosingReturnType, _filePath, callLine));
                         return true;
                     }
 
@@ -2732,7 +4089,8 @@ public sealed class CrossStackContractUnifier
                         var method = ExtractMethodFromOptionsObject(args[0]) ?? "GET";
                         if (!string.IsNullOrWhiteSpace(url))
                         {
-                            _apiCalls.Add(new TsApiCallSite(method, url, explicitGeneric ?? expectedFromAssignment ?? enclosingReturnType, _filePath, callLine));
+                            var castType = TryPeekTrailingAsCast();
+                            _apiCalls.Add(new TsApiCallSite(method, url, explicitGeneric ?? castType ?? expectedFromAssignment ?? enclosingReturnType, _filePath, callLine));
                             return true;
                         }
                     }
@@ -2932,7 +4290,14 @@ public sealed class CrossStackContractUnifier
                     var isLeadingBaseUrl = sb.Length == 0 &&
                                            nextChunk.StartsWith('/') &&
                                            BaseUrlVarHints.Any(h => paramName.Contains(h, StringComparison.OrdinalIgnoreCase));
-                    if (!isLeadingBaseUrl)
+                    // If template has trailing `${qs}` directly attached without '/'
+                    var isQueryVar = sb.Length > 0 && sb[^1] != '/' &&
+                                     (nextChunk.Length == 0 || nextChunk.StartsWith('?') || nextChunk.StartsWith('&')) &&
+                                     (paramName.Contains("qs", StringComparison.OrdinalIgnoreCase) ||
+                                      paramName.Contains("query", StringComparison.OrdinalIgnoreCase) ||
+                                      paramName.Contains("search", StringComparison.OrdinalIgnoreCase) ||
+                                      paramName.Contains("params", StringComparison.OrdinalIgnoreCase));
+                    if (!isLeadingBaseUrl && !isQueryVar)
                     {
                         sb.Append('{').Append(paramName).Append('}');
                     }
@@ -2962,6 +4327,11 @@ public sealed class CrossStackContractUnifier
                     if (part.Count == 1 && part[0].Kind is TsTokenKind.StringLiteral or TsTokenKind.TemplateNoSub)
                     {
                         sb.Append(part[0].Value);
+                    }
+                    else if (part.Count == 1 && part[0].Kind == TsTokenKind.Identifier &&
+                             _knownStringVars.TryGetValue(part[0].Text, out var knownPart))
+                    {
+                        sb.Append(knownPart);
                     }
                     else
                     {
@@ -2993,6 +4363,11 @@ public sealed class CrossStackContractUnifier
             while (!IsAtEnd)
             {
                 if (paren == 0 && Current.Kind is TsTokenKind.Semicolon or TsTokenKind.CloseBrace or TsTokenKind.Comma)
+                {
+                    break;
+                }
+
+                if (paren == 0 && collected.Count > 0 && IsAsiBoundary(collected[^1], Current))
                 {
                     break;
                 }
@@ -3037,14 +4412,31 @@ public sealed class CrossStackContractUnifier
 
         private static string? ExtractMethodFromOptionsObject(IReadOnlyList<TsToken> tokens)
         {
-            for (var i = 0; i < tokens.Count - 2; i++)
+            var brace = 0;
+            var paren = 0;
+            var bracket = 0;
+
+            for (var i = 0; i < tokens.Count; i++)
             {
-                if (tokens[i].Kind == TsTokenKind.Identifier &&
-                    tokens[i].Text == "method" &&
+                var tok = tokens[i];
+                if (brace == 1 && paren == 0 && bracket == 0 &&
+                    i < tokens.Count - 2 &&
+                    tok.Kind == TsTokenKind.Identifier &&
+                    tok.Text == "method" &&
                     tokens[i + 1].Kind == TsTokenKind.Colon &&
                     tokens[i + 2].Kind is TsTokenKind.StringLiteral or TsTokenKind.TemplateNoSub)
                 {
                     return tokens[i + 2].Value.Trim().ToUpperInvariant();
+                }
+
+                switch (tok.Kind)
+                {
+                    case TsTokenKind.OpenBrace: brace++; break;
+                    case TsTokenKind.CloseBrace: if (brace > 0) brace--; break;
+                    case TsTokenKind.OpenParen: paren++; break;
+                    case TsTokenKind.CloseParen: if (paren > 0) paren--; break;
+                    case TsTokenKind.OpenBracket: bracket++; break;
+                    case TsTokenKind.CloseBracket: if (bracket > 0) bracket--; break;
                 }
             }
 
@@ -3053,26 +4445,59 @@ public sealed class CrossStackContractUnifier
 
         private string? ExtractUrlFromOptionsObject(IReadOnlyList<TsToken> tokens)
         {
-            for (var i = 0; i < tokens.Count - 2; i++)
+            var brace = 0;
+            var paren = 0;
+            var bracket = 0;
+
+            for (var i = 0; i < tokens.Count; i++)
             {
-                if (tokens[i].Kind == TsTokenKind.Identifier &&
-                    tokens[i].Text == "url" &&
+                var tok = tokens[i];
+                if (brace == 1 && paren == 0 && bracket == 0 &&
+                    i < tokens.Count - 2 &&
+                    tok.Kind == TsTokenKind.Identifier &&
+                    tok.Text == "url" &&
                     tokens[i + 1].Kind == TsTokenKind.Colon)
                 {
                     var valTokens = new List<TsToken>();
+                    var vBrace = 0;
+                    var vParen = 0;
+                    var vBracket = 0;
                     for (var j = i + 2; j < tokens.Count; j++)
                     {
-                        if (tokens[j].Kind is TsTokenKind.Comma or TsTokenKind.CloseBrace)
+                        var vt = tokens[j];
+                        if (vBrace == 0 && vParen == 0 && vBracket == 0 &&
+                            vt.Kind is TsTokenKind.Comma or TsTokenKind.CloseBrace)
                         {
                             break;
                         }
-                        valTokens.Add(tokens[j]);
+
+                        switch (vt.Kind)
+                        {
+                            case TsTokenKind.OpenBrace: vBrace++; break;
+                            case TsTokenKind.CloseBrace: if (vBrace > 0) vBrace--; break;
+                            case TsTokenKind.OpenParen: vParen++; break;
+                            case TsTokenKind.CloseParen: if (vParen > 0) vParen--; break;
+                            case TsTokenKind.OpenBracket: vBracket++; break;
+                            case TsTokenKind.CloseBracket: if (vBracket > 0) vBracket--; break;
+                        }
+
+                        valTokens.Add(vt);
                     }
 
                     if (TryResolveUrlArgument(valTokens, out var resolved))
                     {
                         return resolved;
                     }
+                }
+
+                switch (tok.Kind)
+                {
+                    case TsTokenKind.OpenBrace: brace++; break;
+                    case TsTokenKind.CloseBrace: if (brace > 0) brace--; break;
+                    case TsTokenKind.OpenParen: paren++; break;
+                    case TsTokenKind.CloseParen: if (paren > 0) paren--; break;
+                    case TsTokenKind.OpenBracket: bracket++; break;
+                    case TsTokenKind.CloseBracket: if (bracket > 0) bracket--; break;
                 }
             }
 
@@ -3182,12 +4607,13 @@ public sealed class CrossStackContractUnifier
                     continue;
                 }
 
-                // Unwrap generic wrapper like Promise<OrderSummary> / Array<OrderSummary>
+                // Unwrap generic wrapper like Promise<OrderSummary> / Array<OrderSummary> / AxiosResponse<OrderSummary>
                 if (current.Count >= 4 &&
                     current[0].Kind == TsTokenKind.Identifier &&
                     WrapperReturnTypes.Contains(current[0].Text) &&
                     current[1].Kind == TsTokenKind.LessThan &&
-                    current[^1].Kind == TsTokenKind.GreaterThan)
+                    current[^1].Kind == TsTokenKind.GreaterThan &&
+                    AnglesSpanToEnd(current, 1))
                 {
                     current = UnwrapOuterParens(current.GetRange(2, current.Count - 3));
                     continue;
@@ -3196,14 +4622,76 @@ public sealed class CrossStackContractUnifier
                 break;
             }
 
-            if (current.Count == 1 &&
-                current[0].Kind == TsTokenKind.Identifier &&
-                !PrimitiveOrIgnoredTypes.Contains(current[0].Text))
+            if (IsDottedIdentifierPrefix(current, current.Count) &&
+                !PrimitiveOrIgnoredTypes.Contains(current[^1].Text))
             {
-                return current[0].Text;
+                return current[^1].Text;
             }
 
             return null;
+        }
+
+        private static bool AnglesSpanToEnd(IReadOnlyList<TsToken> tokens, int openIdx)
+        {
+            var depth = 0;
+            for (var i = openIdx; i < tokens.Count; i++)
+            {
+                if (tokens[i].Kind == TsTokenKind.LessThan) depth++;
+                else if (tokens[i].Kind == TsTokenKind.GreaterThan)
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return i == tokens.Count - 1;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private List<string> ExtractTypeParamNames()
+        {
+            var names = new List<string>();
+            if (Current.Kind != TsTokenKind.LessThan)
+            {
+                return names;
+            }
+
+            _pos++; // '<'
+            var depth = 1;
+            var expectName = true;
+            while (!IsAtEnd && depth > 0)
+            {
+                if (Current.Kind == TsTokenKind.LessThan)
+                {
+                    depth++;
+                    expectName = false;
+                }
+                else if (Current.Kind == TsTokenKind.GreaterThan)
+                {
+                    depth--;
+                }
+                else if (depth == 1)
+                {
+                    if (Current.Kind == TsTokenKind.Comma)
+                    {
+                        expectName = true;
+                    }
+                    else if (expectName && Current.Kind == TsTokenKind.Identifier)
+                    {
+                        names.Add(Current.Text);
+                        expectName = false;
+                    }
+                    else if (Current.Kind == TsTokenKind.Equals ||
+                             (Current.Kind == TsTokenKind.Identifier && Current.Text == "extends"))
+                    {
+                        expectName = false;
+                    }
+                }
+                _pos++;
+            }
+
+            return names;
         }
 
         private void SkipBalancedAngles()

@@ -26,3 +26,15 @@ dist/
 # OS & editor junk
 .DS_Store
 Thumbs.db
+
+# TypeScript incremental build info
+*.tsbuildinfo
+
+# .NET test results & coverage
+TestResults/
+*.trx
+coverage/
+
+# SQLite rollback journal & npm logs
+*.db-journal
+npm-debug.log*

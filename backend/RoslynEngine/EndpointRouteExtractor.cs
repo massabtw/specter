@@ -70,18 +70,276 @@ public static class EndpointRouteExtractor
         var treeList = trees.ToList();
         var combinedReturnTypes = BuildMethodReturnTypeMap(treeList, methodReturnTypes);
         var methodNodes = IndexMethodDeclarations(treeList);
+        var allCallableNodes = treeList
+            .SelectMany(t => t.Tree.GetRoot().DescendantNodes().Where(n => n is MethodDeclarationSyntax or LocalFunctionStatementSyntax))
+            .ToList();
+        var nodeSeedPrefixes = PropagateGroupPrefixesAcrossMethods(treeList, methodNodes, allCallableNodes);
         var endpoints = new List<AspNetEndpointInfo>();
 
         foreach (var (filePath, tree) in treeList)
         {
             var root = tree.GetRoot();
-            var constants = ConstantStringFolder.ExtractConstants(root);
+            var constants = ConstantStringFolder.ExtractConstants(root, seed: null, includeMethodLocals: false);
 
-            ExtractMinimalApiEndpoints(filePath, tree, root, constants, combinedReturnTypes, methodNodes, endpoints);
+            ExtractMinimalApiEndpoints(filePath, tree, root, constants, combinedReturnTypes, methodNodes, nodeSeedPrefixes, endpoints);
             ExtractMvcControllerEndpoints(filePath, tree, root, constants, endpoints);
         }
 
         return endpoints;
+    }
+
+    private static Dictionary<SyntaxNode, Dictionary<string, string>> PropagateGroupPrefixesAcrossMethods(
+        IReadOnlyList<(string FilePath, SyntaxTree Tree)> treeList,
+        IReadOnlyDictionary<string, MethodDeclarationSyntax> methodNodes,
+        IReadOnlyList<SyntaxNode> allCallableNodes)
+    {
+        var nodeSeeds = new Dictionary<SyntaxNode, Dictionary<string, string>>();
+        foreach (var n in allCallableNodes)
+        {
+            nodeSeeds[n] = new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+
+        static LocalFunctionStatementSyntax? ResolveTargetLocalFunction(InvocationExpressionSyntax inv, string calleeName)
+        {
+            if (inv.Expression is not IdentifierNameSyntax)
+            {
+                return null;
+            }
+
+            foreach (var ancestor in inv.Ancestors())
+            {
+                switch (ancestor)
+                {
+                    case BlockSyntax block:
+                        foreach (var lf in block.Statements.OfType<LocalFunctionStatementSyntax>())
+                        {
+                            if (lf.Identifier.ValueText == calleeName)
+                            {
+                                return lf;
+                            }
+                        }
+                        break;
+
+                    case BaseMethodDeclarationSyntax:
+                    case AccessorDeclarationSyntax:
+                        return null;
+
+                    case CompilationUnitSyntax unit:
+                        foreach (var gs in unit.Members.OfType<GlobalStatementSyntax>())
+                        {
+                            if (gs.Statement is LocalFunctionStatementSyntax topLf &&
+                                topLf.Identifier.ValueText == calleeName)
+                            {
+                                return topLf;
+                            }
+                        }
+                        return null;
+                }
+            }
+
+            return null;
+        }
+
+        void RecordCallSiteSeeds(
+            InvocationExpressionSyntax inv,
+            IReadOnlyDictionary<string, string> constants,
+            IReadOnlyDictionary<string, string> groupPrefixes)
+        {
+            var calleeName = inv.Expression switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                MemberAccessExpressionSyntax ma => ma.Name.Identifier.ValueText,
+                _ => null
+            };
+            if (string.IsNullOrEmpty(calleeName) || MinimalApiMethods.ContainsKey(calleeName) || calleeName is "MapGroup" or "MapMethods")
+            {
+                return;
+            }
+
+            SyntaxNode? targetNode = ResolveTargetLocalFunction(inv, calleeName);
+            ParameterListSyntax? targetParams = targetNode is LocalFunctionStatementSyntax localFn
+                ? localFn.ParameterList
+                : null;
+            var isExtension = false;
+
+            if (targetNode is null && methodNodes.TryGetValue(calleeName, out var targetMethod))
+            {
+                targetNode = targetMethod;
+                targetParams = targetMethod.ParameterList;
+                isExtension = targetParams.Parameters.Count > 0 &&
+                              targetParams.Parameters[0].Modifiers.Any(SyntaxKind.ThisKeyword);
+            }
+
+            if (targetNode is null || targetParams is null || !nodeSeeds.TryGetValue(targetNode, out var targetSeedMap))
+            {
+                return;
+            }
+
+            if (isExtension && inv.Expression is MemberAccessExpressionSyntax extMa)
+            {
+                var recvPrefix = TryResolveGroupPrefix(extMa.Expression, constants, groupPrefixes);
+                if (recvPrefix is not null)
+                {
+                    var pName = targetParams.Parameters[0].Identifier.ValueText;
+                    targetSeedMap[pName] = recvPrefix;
+                }
+            }
+
+            var paramOffset = isExtension ? 1 : 0;
+            var args = inv.ArgumentList.Arguments;
+            for (var i = 0; i < args.Count; i++)
+            {
+                var argPrefix = TryResolveGroupPrefix(args[i].Expression, constants, groupPrefixes);
+                if (argPrefix is null)
+                {
+                    continue;
+                }
+
+                string? targetParamName = null;
+                if (args[i].NameColon is not null)
+                {
+                    targetParamName = args[i].NameColon!.Name.Identifier.ValueText;
+                }
+                else
+                {
+                    var paramIdx = i + paramOffset;
+                    if (paramIdx < targetParams.Parameters.Count)
+                    {
+                        targetParamName = targetParams.Parameters[paramIdx].Identifier.ValueText;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(targetParamName))
+                {
+                    targetSeedMap[targetParamName] = argPrefix;
+                }
+            }
+        }
+
+        for (var pass = 0; pass < 4; pass++)
+        {
+            var changed = false;
+            foreach (var (_, tree) in treeList)
+            {
+                var root = tree.GetRoot();
+                var constants = ConstantStringFolder.ExtractConstants(root, seed: null, includeMethodLocals: false);
+                var topPrefixes = new Dictionary<string, string>(StringComparer.Ordinal);
+
+                if (root is CompilationUnitSyntax unit)
+                {
+                    foreach (var globalStmt in unit.Members.OfType<GlobalStatementSyntax>())
+                    {
+                        CollectPrefixesInNode(globalStmt.Statement, constants, topPrefixes, inv =>
+                        {
+                            var prevCount = nodeSeeds.Values.Sum(d => d.Count);
+                            RecordCallSiteSeeds(inv, constants, topPrefixes);
+                            if (nodeSeeds.Values.Sum(d => d.Count) != prevCount)
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+
+                foreach (var localFn in root.DescendantNodes().OfType<LocalFunctionStatementSyntax>())
+                {
+                    var localPrefixes = new Dictionary<string, string>(topPrefixes, StringComparer.Ordinal);
+                    if (nodeSeeds.TryGetValue(localFn, out var seedMap))
+                    {
+                        foreach (var kv in seedMap)
+                        {
+                            localPrefixes[kv.Key] = kv.Value;
+                        }
+                    }
+
+                    SyntaxNode? body = (SyntaxNode?)localFn.Body ?? localFn.ExpressionBody;
+                    if (body is not null)
+                    {
+                        CollectPrefixesInNode(body, constants, localPrefixes, inv =>
+                        {
+                            var prevCount = nodeSeeds.Values.Sum(d => d.Count);
+                            RecordCallSiteSeeds(inv, constants, localPrefixes);
+                            if (nodeSeeds.Values.Sum(d => d.Count) != prevCount)
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+
+                foreach (var method in root.DescendantNodes().OfType<MethodDeclarationSyntax>())
+                {
+                    var localPrefixes = new Dictionary<string, string>(topPrefixes, StringComparer.Ordinal);
+                    if (nodeSeeds.TryGetValue(method, out var seedMap))
+                    {
+                        foreach (var kv in seedMap)
+                        {
+                            localPrefixes[kv.Key] = kv.Value;
+                        }
+                    }
+
+                    SyntaxNode? body = (SyntaxNode?)method.Body ?? method.ExpressionBody;
+                    if (body is not null)
+                    {
+                        CollectPrefixesInNode(body, constants, localPrefixes, inv =>
+                        {
+                            var prevCount = nodeSeeds.Values.Sum(d => d.Count);
+                            RecordCallSiteSeeds(inv, constants, localPrefixes);
+                            if (nodeSeeds.Values.Sum(d => d.Count) != prevCount)
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+            }
+
+            if (!changed)
+            {
+                break;
+            }
+        }
+
+        return nodeSeeds;
+    }
+
+    private static void CollectPrefixesInNode(
+        SyntaxNode rootNode,
+        IReadOnlyDictionary<string, string> constants,
+        Dictionary<string, string> prefixes,
+        Action<InvocationExpressionSyntax> onInvocation)
+    {
+        foreach (var node in rootNode.DescendantNodesAndSelf(n => n is not LocalFunctionStatementSyntax))
+        {
+            if (node is LocalDeclarationStatementSyntax localDecl)
+            {
+                foreach (var variable in localDecl.Declaration.Variables)
+                {
+                    if (variable.Initializer is null)
+                    {
+                        continue;
+                    }
+
+                    var prefix = TryResolveGroupPrefix(variable.Initializer.Value, constants, prefixes);
+                    if (prefix is not null)
+                    {
+                        prefixes[variable.Identifier.ValueText] = prefix;
+                    }
+                }
+            }
+            else if (node is AssignmentExpressionSyntax assign && assign.Left is IdentifierNameSyntax targetId)
+            {
+                var prefix = TryResolveGroupPrefix(assign.Right, constants, prefixes);
+                if (prefix is not null)
+                {
+                    prefixes[targetId.Identifier.ValueText] = prefix;
+                }
+            }
+            else if (node is InvocationExpressionSyntax inv)
+            {
+                onInvocation(inv);
+            }
+        }
     }
 
     #region Minimal API Extraction
@@ -93,6 +351,7 @@ public static class EndpointRouteExtractor
         IReadOnlyDictionary<string, string> constants,
         IReadOnlyDictionary<string, string> methodReturnTypes,
         IReadOnlyDictionary<string, MethodDeclarationSyntax> methodNodes,
+        IReadOnlyDictionary<SyntaxNode, Dictionary<string, string>> nodeSeedPrefixes,
         List<AspNetEndpointInfo> endpoints)
     {
         // Track MapGroup variables across top-level statements and per-method scopes.
@@ -114,6 +373,7 @@ public static class EndpointRouteExtractor
                     topParamTypes,
                     methodReturnTypes,
                     methodNodes,
+                    nodeSeedPrefixes,
                     seenInvocations,
                     endpoints);
             }
@@ -122,6 +382,13 @@ public static class EndpointRouteExtractor
         foreach (var method in root.DescendantNodes().OfType<MethodDeclarationSyntax>())
         {
             var localPrefixes = new Dictionary<string, string>(topLevelGroupPrefixes, StringComparer.Ordinal);
+            if (nodeSeedPrefixes.TryGetValue(method, out var seeded))
+            {
+                foreach (var kv in seeded)
+                {
+                    localPrefixes[kv.Key] = kv.Value;
+                }
+            }
             var paramTypes = ExtractParameterTypeMap(method.ParameterList);
             if (method.Body is not null)
             {
@@ -136,6 +403,7 @@ public static class EndpointRouteExtractor
                         paramTypes,
                         methodReturnTypes,
                         methodNodes,
+                        nodeSeedPrefixes,
                         seenInvocations,
                         endpoints);
                 }
@@ -166,11 +434,46 @@ public static class EndpointRouteExtractor
         Dictionary<string, string> scopeTypes,
         IReadOnlyDictionary<string, string> methodReturnTypes,
         IReadOnlyDictionary<string, MethodDeclarationSyntax> methodNodes,
+        IReadOnlyDictionary<SyntaxNode, Dictionary<string, string>> nodeSeedPrefixes,
         HashSet<TextSpan> seenInvocations,
         List<AspNetEndpointInfo> endpoints)
     {
-        foreach (var node in stmt.DescendantNodesAndSelf())
+        foreach (var node in stmt.DescendantNodesAndSelf(n => n is not LocalFunctionStatementSyntax || n == stmt))
         {
+            if (node is LocalFunctionStatementSyntax localFn)
+            {
+                var fnPrefixes = new Dictionary<string, string>(groupPrefixes, StringComparer.Ordinal);
+                if (nodeSeedPrefixes.TryGetValue(localFn, out var seededFn))
+                {
+                    foreach (var kv in seededFn)
+                    {
+                        fnPrefixes[kv.Key] = kv.Value;
+                    }
+                }
+                var fnTypes = new Dictionary<string, string>(scopeTypes, StringComparer.Ordinal);
+                foreach (var kv in ExtractParameterTypeMap(localFn.ParameterList))
+                {
+                    fnTypes[kv.Key] = kv.Value;
+                }
+
+                if (localFn.Body is not null)
+                {
+                    foreach (var innerStmt in localFn.Body.Statements)
+                    {
+                        ScanStatementForGroupsAndEndpoints(
+                            innerStmt, filePath, tree, constants, fnPrefixes, fnTypes,
+                            methodReturnTypes, methodNodes, nodeSeedPrefixes, seenInvocations, endpoints);
+                    }
+                }
+                else if (localFn.ExpressionBody is not null)
+                {
+                    ScanExpressionForEndpoints(
+                        localFn.ExpressionBody.Expression, filePath, tree, constants, fnPrefixes, fnTypes,
+                        methodReturnTypes, methodNodes, seenInvocations, endpoints);
+                }
+                continue;
+            }
+
             if (node is LocalDeclarationStatementSyntax nestedLocal)
             {
                 var nestedType = nestedLocal.Declaration.Type.IsVar ? null : nestedLocal.Declaration.Type.ToString().Trim();
@@ -296,8 +599,24 @@ public static class EndpointRouteExtractor
             return;
         }
 
-        var routeArg = args[0].Expression;
-        var handlerArg = args[^1].Expression;
+        var routeArg = FindMinimalApiArg(args, "pattern", 0);
+        var handlerArg = methodName == "MapMethods"
+            ? (FindMinimalApiArg(args, "handler", 2) ?? FindMinimalApiArg(args, "requestDelegate", 2) ?? args[^1].Expression)
+            : (FindMinimalApiArg(args, "handler", 1) ?? FindMinimalApiArg(args, "requestDelegate", 1) ?? args[^1].Expression);
+
+        if (routeArg is null)
+        {
+            return;
+        }
+
+        if (methodName == "MapMethods")
+        {
+            var methodsArg = FindMinimalApiArg(args, "httpMethods", 1);
+            if (methodsArg is not null)
+            {
+                httpMethods = ExtractHttpMethodsArray(methodsArg, constants);
+            }
+        }
 
         var rawRoute = ConstantStringFolder.TryFold(routeArg, constants);
         if (rawRoute is null)
@@ -309,17 +628,17 @@ public static class EndpointRouteExtractor
         var fullRoute = NormalizeRoute(CombineRoutes(groupPrefix, rawRoute));
         var lineNumber = tree.GetLineSpan(inv.Span).StartLinePosition.Line + 1;
 
-        var (handlerMethod, requestBodyType, responseDtoType) = AnalyzeMinimalApiHandler(
-            handlerArg,
-            inv,
-            httpMethods[0],
-            fullRoute,
-            scopeTypes,
-            methodReturnTypes,
-            methodNodes);
-
         foreach (var httpMethod in httpMethods)
         {
+            var (handlerMethod, requestBodyType, responseDtoType) = AnalyzeMinimalApiHandler(
+                handlerArg,
+                inv,
+                httpMethod,
+                fullRoute,
+                scopeTypes,
+                methodReturnTypes,
+                methodNodes);
+
             endpoints.Add(new AspNetEndpointInfo(
                 HttpMethod: httpMethod,
                 RouteTemplate: fullRoute,
@@ -329,6 +648,28 @@ public static class EndpointRouteExtractor
                 FilePath: filePath,
                 LineNumber: lineNumber));
         }
+    }
+
+    private static ExpressionSyntax? FindMinimalApiArg(
+        SeparatedSyntaxList<ArgumentSyntax> args,
+        string name,
+        int positionalIndex)
+    {
+        foreach (var arg in args)
+        {
+            if (arg.NameColon is not null &&
+                string.Equals(arg.NameColon.Name.Identifier.ValueText, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return arg.Expression;
+            }
+        }
+
+        if (positionalIndex >= 0 && positionalIndex < args.Count && args[positionalIndex].NameColon is null)
+        {
+            return args[positionalIndex].Expression;
+        }
+
+        return null;
     }
 
     private static string? TryResolveGroupPrefix(
@@ -467,7 +808,13 @@ public static class EndpointRouteExtractor
         IReadOnlyDictionary<string, string> localScopeTypes,
         IReadOnlyDictionary<string, string> methodReturnTypes)
     {
-        foreach (var inv in body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>())
+        var candidates = body is ExpressionSyntax
+            ? body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>()
+            : body.DescendantNodes().OfType<ReturnStatementSyntax>()
+                .SelectMany(r => r.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                .Concat(body.DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>());
+
+        foreach (var inv in candidates)
         {
             var (methodName, _, receiverText) = AsyncLoopNPlusOneDetector.InspectInvocation(inv);
             if (string.IsNullOrEmpty(methodName))
@@ -475,8 +822,10 @@ public static class EndpointRouteExtractor
                 continue;
             }
 
-            // Skip Results.Ok / TypedResults.Ok wrapper calls; inspect their inner call instead.
-            if (receiverText is "Results" or "TypedResults")
+            // Skip Results.Ok / TypedResults.Ok / logger / validator noise calls
+            if (receiverText is "Results" or "TypedResults" ||
+                methodName.StartsWith("Log", StringComparison.Ordinal) ||
+                methodName is "ToString" or "Validate" or "ValidateAsync")
             {
                 continue;
             }
@@ -484,6 +833,12 @@ public static class EndpointRouteExtractor
             if (!string.IsNullOrEmpty(receiverText) &&
                 localScopeTypes.TryGetValue(receiverText, out var receiverType))
             {
+                if (receiverType.Contains("Logger", StringComparison.OrdinalIgnoreCase) ||
+                    receiverType.Contains("Validator", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 var qualified = $"{receiverType}.{methodName}";
                 if (methodReturnTypes.ContainsKey(qualified) || IsRepositoryOrServiceType(receiverType))
                 {
@@ -631,8 +986,46 @@ public static class EndpointRouteExtractor
                     methods.Add(val.Trim().ToUpperInvariant());
                 }
             }
+            else if (child is MemberAccessExpressionSyntax ma)
+            {
+                var folded = ConstantStringFolder.TryFold(ma, constants);
+                if (!string.IsNullOrWhiteSpace(folded))
+                {
+                    methods.Add(folded.Trim().ToUpperInvariant());
+                    continue;
+                }
+
+                var resolved = TryResolveHttpMethodMember(ma);
+                if (!string.IsNullOrWhiteSpace(resolved))
+                {
+                    methods.Add(resolved);
+                }
+            }
         }
         return methods.Count > 0 ? methods.Distinct(StringComparer.OrdinalIgnoreCase).ToList() : ["GET"];
+    }
+
+    private static string? TryResolveHttpMethodMember(MemberAccessExpressionSyntax ma)
+    {
+        var exprToCheck = ma;
+        if (exprToCheck.Name.Identifier.ValueText == "Method" &&
+            exprToCheck.Expression is MemberAccessExpressionSyntax innerMa)
+        {
+            exprToCheck = innerMa;
+        }
+
+        var owner = exprToCheck.Expression.ToString().Trim();
+        if (owner.EndsWith("HttpMethods", StringComparison.Ordinal) ||
+            owner.EndsWith("HttpMethod", StringComparison.Ordinal))
+        {
+            var verb = exprToCheck.Name.Identifier.ValueText.ToUpperInvariant();
+            if (verb is "GET" or "POST" or "PUT" or "DELETE" or "PATCH" or "HEAD" or "OPTIONS" or "TRACE" or "CONNECT")
+            {
+                return verb;
+            }
+        }
+
+        return null;
     }
 
     #endregion
@@ -663,17 +1056,18 @@ public static class EndpointRouteExtractor
                 ? className[..^"Controller".Length]
                 : className;
 
+            var areaToken = ExtractAreaAttributeValue(classDecl.AttributeLists, constants);
             var classRoute = ExtractRouteAttributeTemplate(classDecl.AttributeLists, constants) ?? string.Empty;
-            classRoute = ReplaceRouteTokens(classRoute, controllerToken, actionName: null);
 
             foreach (var method in classDecl.Members.OfType<MethodDeclarationSyntax>())
             {
-                if (!method.Modifiers.Any(SyntaxKind.PublicKeyword))
+                if (!method.Modifiers.Any(SyntaxKind.PublicKeyword) || HasNonActionAttribute(method.AttributeLists))
                 {
                     continue;
                 }
 
                 var methodName = method.Identifier.ValueText;
+                var actionToken = ExtractActionNameAttributeValue(method.AttributeLists, constants) ?? methodName;
                 var actionRoutes = ExtractMethodHttpRoutes(method.AttributeLists, constants);
                 if (actionRoutes.Count == 0)
                 {
@@ -687,22 +1081,22 @@ public static class EndpointRouteExtractor
 
                 foreach (var (httpMethod, actionTemplate) in actionRoutes)
                 {
-                    var resolvedAction = ReplaceRouteTokens(actionTemplate, controllerToken, methodName);
                     string combined;
-                    if (resolvedAction.StartsWith("~/", StringComparison.Ordinal))
+                    if (actionTemplate.StartsWith("~/", StringComparison.Ordinal))
                     {
-                        combined = resolvedAction[1..];
+                        combined = actionTemplate[1..];
                     }
-                    else if (resolvedAction.StartsWith('/'))
+                    else if (actionTemplate.StartsWith('/'))
                     {
-                        combined = resolvedAction;
+                        combined = actionTemplate;
                     }
                     else
                     {
-                        combined = CombineRoutes(classRoute, resolvedAction);
+                        combined = CombineRoutes(classRoute, actionTemplate);
                     }
 
-                    var fullRoute = NormalizeRoute(combined);
+                    var resolvedRoute = ReplaceRouteTokens(combined, controllerToken, actionToken, areaToken);
+                    var fullRoute = NormalizeRoute(resolvedRoute);
                     var requestBodyType = ExtractRequestBodyType(method.ParameterList, httpMethod);
 
                     endpoints.Add(new AspNetEndpointInfo(
@@ -829,12 +1223,24 @@ public static class EndpointRouteExtractor
         {
             routes.Add(("GET", standaloneRoute));
         }
+        else if (routes.Count > 0 && standaloneRoute is not null)
+        {
+            for (var i = 0; i < routes.Count; i++)
+            {
+                if (string.IsNullOrEmpty(routes[i].Template))
+                {
+                    routes[i] = (routes[i].HttpMethod, standaloneRoute);
+                }
+            }
+        }
 
         return routes;
     }
 
     private static string? ExtractProducesResponseType(SyntaxList<AttributeListSyntax> attributeLists)
     {
+        string? fallback2xx = null;
+
         foreach (var attr in attributeLists.SelectMany(al => al.Attributes))
         {
             var shortName = GetAttributeShortName(attr);
@@ -843,9 +1249,12 @@ public static class EndpointRouteExtractor
                 continue;
             }
 
+            TypeSyntax? dtoTypeSyntax = null;
+            int? statusCode = null;
+
             if (attr.Name is GenericNameSyntax gen && gen.TypeArgumentList.Arguments.Count >= 1)
             {
-                return UnwrapDtoTypeName(gen.TypeArgumentList.Arguments[0]);
+                dtoTypeSyntax = gen.TypeArgumentList.Arguments[0];
             }
 
             if (attr.ArgumentList is not null)
@@ -854,12 +1263,107 @@ public static class EndpointRouteExtractor
                 {
                     if (arg.Expression is TypeOfExpressionSyntax typeOfExpr)
                     {
-                        return UnwrapDtoTypeName(typeOfExpr.Type);
+                        dtoTypeSyntax ??= typeOfExpr.Type;
+                    }
+                    else if (arg.NameEquals?.Name.Identifier.ValueText == "Type" &&
+                             arg.Expression is TypeOfExpressionSyntax namedTypeOf)
+                    {
+                        dtoTypeSyntax = namedTypeOf.Type;
+                    }
+                    else
+                    {
+                        statusCode ??= TryExtractStatusCode(arg.Expression);
                     }
                 }
             }
+
+            if (dtoTypeSyntax is null)
+            {
+                continue;
+            }
+
+            if (statusCode is >= 300)
+            {
+                continue;
+            }
+
+            var unwrapped = UnwrapDtoTypeName(dtoTypeSyntax);
+            if (unwrapped is null)
+            {
+                continue;
+            }
+
+            if (statusCode == 200)
+            {
+                return unwrapped;
+            }
+
+            fallback2xx ??= unwrapped;
         }
 
+        return fallback2xx;
+    }
+
+    private static int? TryExtractStatusCode(ExpressionSyntax expr)
+    {
+        if (expr is LiteralExpressionSyntax lit && lit.IsKind(SyntaxKind.NumericLiteralExpression) &&
+            lit.Token.Value is int code)
+        {
+            return code;
+        }
+
+        if (expr is MemberAccessExpressionSyntax ma)
+        {
+            var name = ma.Name.Identifier.ValueText;
+            if (name.StartsWith("Status", StringComparison.Ordinal) && name.Length >= 9 &&
+                int.TryParse(name.AsSpan(6, 3), out var parsed))
+            {
+                return parsed;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasNonActionAttribute(SyntaxList<AttributeListSyntax> attributeLists)
+    {
+        foreach (var attr in attributeLists.SelectMany(al => al.Attributes))
+        {
+            if (GetAttributeShortName(attr) is "NonAction" or "NonActionAttribute")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string? ExtractActionNameAttributeValue(
+        SyntaxList<AttributeListSyntax> attributeLists,
+        IReadOnlyDictionary<string, string> constants)
+    {
+        foreach (var attr in attributeLists.SelectMany(al => al.Attributes))
+        {
+            if (GetAttributeShortName(attr) is "ActionName" or "ActionNameAttribute" &&
+                attr.ArgumentList is { Arguments.Count: > 0 })
+            {
+                return ConstantStringFolder.TryFold(attr.ArgumentList.Arguments[0].Expression, constants);
+            }
+        }
+        return null;
+    }
+
+    private static string? ExtractAreaAttributeValue(
+        SyntaxList<AttributeListSyntax> attributeLists,
+        IReadOnlyDictionary<string, string> constants)
+    {
+        foreach (var attr in attributeLists.SelectMany(al => al.Attributes))
+        {
+            if (GetAttributeShortName(attr) is "Area" or "AreaAttribute" &&
+                attr.ArgumentList is { Arguments.Count: > 0 })
+            {
+                return ConstantStringFolder.TryFold(attr.ArgumentList.Arguments[0].Expression, constants);
+            }
+        }
         return null;
     }
 
@@ -872,7 +1376,7 @@ public static class EndpointRouteExtractor
         _ => attr.Name.ToString()
     };
 
-    private static string ReplaceRouteTokens(string template, string controllerName, string? actionName)
+    private static string ReplaceRouteTokens(string template, string controllerName, string? actionName, string? areaName = null)
     {
         if (string.IsNullOrEmpty(template))
         {
@@ -883,6 +1387,10 @@ public static class EndpointRouteExtractor
         if (!string.IsNullOrEmpty(actionName))
         {
             result = result.Replace("[action]", actionName.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase);
+        }
+        if (!string.IsNullOrEmpty(areaName))
+        {
+            result = result.Replace("[area]", areaName.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase);
         }
 
         return result;
@@ -1138,7 +1646,9 @@ public static class EndpointRouteExtractor
                 default:
                 {
                     var text = UnwrapRawTypeName(typeSyntax.ToString());
-                    return VoidOrUntypedReturnTypes.Contains(text) ? null : text;
+                    return VoidOrUntypedReturnTypes.Contains(text) || PrimitiveOrFrameworkTypes.Contains(text)
+                        ? null
+                        : text;
                 }
             }
         }
@@ -1147,6 +1657,11 @@ public static class EndpointRouteExtractor
     private static string UnwrapRawTypeName(string raw)
     {
         var trimmed = raw.Trim().TrimEnd('?');
+        var ltIdx = trimmed.IndexOf('<');
+        if (ltIdx > 0)
+        {
+            trimmed = trimmed[..ltIdx];
+        }
         var dotIdx = trimmed.LastIndexOf('.');
         if (dotIdx >= 0 && dotIdx < trimmed.Length - 1)
         {
@@ -1192,7 +1707,8 @@ public static class EndpointRouteExtractor
                 var colonIdx = seg.IndexOf(':');
                 if (colonIdx > 1)
                 {
-                    parts[i] = seg[..colonIdx] + "}";
+                    var isOptional = seg.EndsWith("?}") && !seg[..colonIdx].EndsWith('?');
+                    parts[i] = seg[..colonIdx] + (isOptional ? "?}" : "}");
                 }
             }
         }

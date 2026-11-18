@@ -188,7 +188,7 @@ public static class SqlKeywords
         "OUTPUT", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "FOR", "WINDOW",
         "WITH", "GO", "CONFLICT", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE",
         "ALTER", "DROP", "AS", "ASC", "DESC", "NULLS", "FIRST", "LAST", "IS", "IN",
-        "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "NOT"
+        "BETWEEN", "LIKE", "ILIKE", "SIMILAR", "NOT", "COLLATE"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -323,7 +323,7 @@ public sealed class SqlLexer
 
     private void SkipWhitespace()
     {
-        while (!IsAtEnd && char.IsWhiteSpace(Peek()))
+        while (!IsAtEnd && (char.IsWhiteSpace(Peek()) || Peek() == '\uFEFF'))
         {
             Advance();
         }
@@ -784,7 +784,7 @@ public sealed class SqlLexer
         if (IsIdentifierStart(Peek()))
         {
             var nameStart = _pos;
-            while (!IsAtEnd && IsIdentifierPart(Peek()))
+            while (!IsAtEnd && (char.IsLetterOrDigit(Peek()) || Peek() == '_'))
             {
                 Advance();
             }
@@ -869,9 +869,20 @@ public sealed class SqlLexer
         {
             Advance();
             Advance();
+            var hexDigitsStart = _pos;
             while (!IsAtEnd && IsHexDigit(Peek()))
             {
                 Advance();
+            }
+
+            if (_pos == hexDigitsStart)
+            {
+                _diagnostics.Add(new SqlParseDiagnostic(
+                    "Invalid hexadecimal literal '0x' with no digits.",
+                    startLine,
+                    startCol,
+                    startOffset,
+                    _pos - startOffset));
             }
 
             var hexRaw = _source[startOffset.._pos];
@@ -895,7 +906,7 @@ public sealed class SqlLexer
                 Advance();
             }
 
-            if (!hasDot && Peek() == '.' && char.IsAsciiDigit(Peek(1)))
+            if (!hasDot && Peek() == '.' && Peek(1) != '.')
             {
                 Advance(); // .
                 while (!IsAtEnd && (char.IsAsciiDigit(Peek()) || (Peek() == '_' && char.IsAsciiDigit(Peek(1)))))

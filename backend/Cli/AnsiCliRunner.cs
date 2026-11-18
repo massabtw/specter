@@ -65,9 +65,16 @@ public static class AnsiCliRunner
         {
             if (file.EndsWith(".sql", StringComparison.OrdinalIgnoreCase))
             {
-                var sqlText = File.ReadAllText(file);
-                var columns = RecursiveDescentSqlParser.ParseSchemaDdl(sqlText);
-                sqlSchemas.AddRange(columns);
+                try
+                {
+                    var sqlText = File.ReadAllText(file);
+                    var columns = RecursiveDescentSqlParser.ParseSchemaDdl(sqlText);
+                    sqlSchemas.AddRange(columns);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Skip unreadable SQL files during traversal
+                }
             }
         }
 
@@ -156,9 +163,22 @@ public static class AnsiCliRunner
         }
 
         var command = positional[0].ToLowerInvariant();
+        if (gitDiffMode && command != "blast")
+        {
+            stderr.WriteLine(Colorize($"--git-diff is only valid with the 'blast' command.", BrightRed, useColor));
+            PrintUsage(stderr);
+            return 2;
+        }
+
         switch (command)
         {
             case "help":
+                if (positional.Count > 1)
+                {
+                    stderr.WriteLine(Colorize($"Unexpected argument '{positional[1]}' for 'help' command.", BrightRed, useColor));
+                    PrintUsage(stderr);
+                    return 2;
+                }
                 PrintUsage(stdout);
                 return 0;
 
@@ -190,14 +210,37 @@ public static class AnsiCliRunner
             return 2;
         }
 
-        var repoPath = ResolveRepoPath(positional[1]);
-        if (!Directory.Exists(repoPath))
+        if (positional.Count > 2)
         {
-            stderr.WriteLine(Colorize($"Repository path does not exist: {repoPath}", BrightRed, useColor));
+            stderr.WriteLine(Colorize($"Unexpected extra argument '{positional[2]}' for 'scan' command.", BrightRed, useColor));
+            PrintUsage(stderr);
             return 2;
         }
 
-        var report = ExecuteFullScan(repoPath);
+        if (string.IsNullOrWhiteSpace(positional[1]))
+        {
+            stderr.WriteLine(Colorize("Repository path cannot be empty.", BrightRed, useColor));
+            return 2;
+        }
+
+        string repoPath;
+        ScanReportDto report;
+        try
+        {
+            repoPath = ResolveRepoPath(positional[1]);
+            if (!Directory.Exists(repoPath))
+            {
+                stderr.WriteLine(Colorize($"Repository path does not exist: {repoPath}", BrightRed, useColor));
+                return 2;
+            }
+
+            report = ExecuteFullScan(repoPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+        {
+            stderr.WriteLine(Colorize($"Failed to scan repository: {ex.Message}", BrightRed, useColor));
+            return 2;
+        }
 
         if (outputJson)
         {
@@ -227,14 +270,45 @@ public static class AnsiCliRunner
             return 2;
         }
 
-        var repoPath = ResolveRepoPath(positional[1]);
-        if (!Directory.Exists(repoPath))
+        if (positional.Count > 3 ||
+            (gitDiffMode && positional.Count == 3 && !string.Equals(positional[2], "git-diff", StringComparison.OrdinalIgnoreCase)))
         {
-            stderr.WriteLine(Colorize($"Repository path does not exist: {repoPath}", BrightRed, useColor));
+            stderr.WriteLine(Colorize($"Unexpected extra argument '{positional[^1]}' for 'blast' command.", BrightRed, useColor));
+            PrintUsage(stderr);
             return 2;
         }
 
-        var report = ExecuteFullScan(repoPath);
+        if (string.IsNullOrWhiteSpace(positional[1]))
+        {
+            stderr.WriteLine(Colorize("Repository path cannot be empty.", BrightRed, useColor));
+            return 2;
+        }
+
+        if (!gitDiffMode && string.IsNullOrWhiteSpace(positional[2]))
+        {
+            stderr.WriteLine(Colorize("Target nodeId cannot be empty.", BrightRed, useColor));
+            return 2;
+        }
+
+        string repoPath;
+        ScanReportDto report;
+        try
+        {
+            repoPath = ResolveRepoPath(positional[1]);
+            if (!Directory.Exists(repoPath))
+            {
+                stderr.WriteLine(Colorize($"Repository path does not exist: {repoPath}", BrightRed, useColor));
+                return 2;
+            }
+
+            report = ExecuteFullScan(repoPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or DirectoryNotFoundException or UnauthorizedAccessException or IOException)
+        {
+            stderr.WriteLine(Colorize($"Failed to execute blast radius scan: {ex.Message}", BrightRed, useColor));
+            return 2;
+        }
+
         BlastRadiusReport blast;
 
         if (gitDiffMode || string.Equals(positional[2], "git-diff", StringComparison.OrdinalIgnoreCase))
@@ -263,6 +337,16 @@ public static class AnsiCliRunner
 
     private static string ResolveRepoPath(string requestedPath)
     {
+        if (string.IsNullOrWhiteSpace(requestedPath))
+        {
+            throw new ArgumentException("Repository path cannot be empty.", nameof(requestedPath));
+        }
+
+        if (requestedPath.IndexOf('\0') >= 0)
+        {
+            throw new ArgumentException("Repository path contains invalid null character.", nameof(requestedPath));
+        }
+
         if (Path.IsPathRooted(requestedPath))
         {
             return Path.GetFullPath(requestedPath);
@@ -469,12 +553,25 @@ public static class AnsiCliRunner
     {
         var files = new List<string>();
         var pending = new Stack<string>();
-        pending.Push(rootPath);
+        var visitedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fullRoot = Path.GetFullPath(rootPath);
+        visitedDirs.Add(fullRoot);
+        pending.Push(fullRoot);
 
         while (pending.Count > 0)
         {
             var currentDir = pending.Pop();
-            foreach (var file in Directory.EnumerateFiles(currentDir))
+            IEnumerable<string> enumeratedFiles;
+            try
+            {
+                enumeratedFiles = Directory.EnumerateFiles(currentDir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                continue;
+            }
+
+            foreach (var file in enumeratedFiles)
             {
                 if (file.EndsWith(".sql", StringComparison.OrdinalIgnoreCase) ||
                     file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
@@ -485,12 +582,41 @@ public static class AnsiCliRunner
                 }
             }
 
-            foreach (var subDir in Directory.EnumerateDirectories(currentDir))
+            IEnumerable<string> subDirs;
+            try
+            {
+                subDirs = Directory.EnumerateDirectories(currentDir);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                continue;
+            }
+
+            foreach (var subDir in subDirs)
             {
                 var name = Path.GetFileName(subDir);
-                if (!IgnoredDirectories.Contains(name))
+                if (IgnoredDirectories.Contains(name))
                 {
-                    pending.Push(subDir);
+                    continue;
+                }
+
+                try
+                {
+                    var attrs = File.GetAttributes(subDir);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    var fullSub = Path.GetFullPath(subDir);
+                    if (visitedDirs.Add(fullSub))
+                    {
+                        pending.Push(fullSub);
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    // Skip inaccessible directories
                 }
             }
         }

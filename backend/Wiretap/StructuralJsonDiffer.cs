@@ -7,10 +7,17 @@ using Specter.Daemon.Contracts;
 namespace Specter.Daemon.Wiretap;
 
 /// <summary>
-/// Provides recursive structural SHA-256 Merkle hashing and JSONPath-based structural diffing over JSON payloads.
+/// Provides iterative structural SHA-256 Merkle hashing and JSONPath-based structural diffing over JSON payloads.
 /// </summary>
 public static class StructuralJsonDiffer
 {
+    private const int MaxJsonDepth = 1024;
+
+    private static readonly JsonDocumentOptions ParseOptions = new()
+    {
+        MaxDepth = MaxJsonDepth
+    };
+
     private static readonly HashSet<string> DefaultIgnoredVolatileKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "timestamp",
@@ -31,7 +38,7 @@ public static class StructuralJsonDiffer
 
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json, ParseOptions);
             return HashElement(doc.RootElement);
         }
         catch (JsonException)
@@ -100,187 +107,323 @@ public static class StructuralJsonDiffer
         }
     }
 
-    private static string HashElement(JsonElement element)
+    private sealed class HashFrame
     {
-        switch (element.ValueKind)
+        public JsonElement Element { get; }
+        public HashFrame? Parent { get; }
+        public int ParentSlot { get; }
+        public List<string>? PropertyNames { get; set; }
+        public List<JsonElement>? Children { get; set; }
+        public string[]? ChildHashes { get; set; }
+        public int NextChild { get; set; }
+
+        public HashFrame(JsonElement element, HashFrame? parent, int parentSlot)
         {
-            case JsonValueKind.Object:
-            {
-                var props = new SortedDictionary<string, string>(StringComparer.Ordinal);
-                foreach (var prop in element.EnumerateObject())
-                {
-                    props[prop.Name] = HashElement(prop.Value);
-                }
-
-                var sb = new StringBuilder("O{");
-                foreach (var (name, childHash) in props)
-                {
-                    sb.Append(name.Length)
-                      .Append(':')
-                      .Append(name)
-                      .Append('=')
-                      .Append(childHash)
-                      .Append(';');
-                }
-                sb.Append('}');
-                return Sha256Hex(sb.ToString());
-            }
-
-            case JsonValueKind.Array:
-            {
-                var sb = new StringBuilder("A[");
-                var idx = 0;
-                foreach (var item in element.EnumerateArray())
-                {
-                    sb.Append(idx++)
-                      .Append(':')
-                      .Append(HashElement(item))
-                      .Append(';');
-                }
-                sb.Append(']');
-                return Sha256Hex(sb.ToString());
-            }
-
-            case JsonValueKind.String:
-                return Sha256Hex($"S:{element.GetString()}");
-
-            case JsonValueKind.Number:
-                return Sha256Hex($"N:{CanonicalizeNumber(element)}");
-
-            case JsonValueKind.True:
-                return Sha256Hex("B:true");
-
-            case JsonValueKind.False:
-                return Sha256Hex("B:false");
-
-            case JsonValueKind.Null:
-            case JsonValueKind.Undefined:
-                return Sha256Hex("NULL");
-
-            default:
-                return Sha256Hex($"U:{element.GetRawText()}");
+            Element = element;
+            Parent = parent;
+            ParentSlot = parentSlot;
         }
     }
 
-    private static void DiffElement(
-        JsonElement baseline,
-        JsonElement candidate,
-        string path,
-        HashSet<string> ignored,
-        List<JsonFieldDiff> diffs)
+    private static string HashElement(JsonElement rootElement)
     {
-        if (IsBoolean(baseline.ValueKind) && IsBoolean(candidate.ValueKind))
+        var rootHash = string.Empty;
+        var stack = new Stack<HashFrame>();
+        stack.Push(new HashFrame(rootElement, null, -1));
+
+        while (stack.Count > 0)
         {
-            if (baseline.ValueKind != candidate.ValueKind)
+            var frame = stack.Peek();
+            var element = frame.Element;
+
+            if (element.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
-                diffs.Add(new JsonFieldDiff(path, "ValueChanged", FormatElement(baseline), FormatElement(candidate)));
-            }
-            return;
-        }
-
-        if (baseline.ValueKind != candidate.ValueKind)
-        {
-            diffs.Add(new JsonFieldDiff(path, "TypeChanged", FormatElement(baseline), FormatElement(candidate)));
-            return;
-        }
-
-        switch (baseline.ValueKind)
-        {
-            case JsonValueKind.Object:
-            {
-                var bProps = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-                foreach (var prop in baseline.EnumerateObject())
+                if (frame.Children is null)
                 {
-                    bProps[prop.Name] = prop.Value;
-                }
-
-                var cProps = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-                foreach (var prop in candidate.EnumerateObject())
-                {
-                    cProps[prop.Name] = prop.Value;
-                }
-
-                var allKeys = new SortedSet<string>(bProps.Keys, StringComparer.Ordinal);
-                foreach (var key in cProps.Keys)
-                {
-                    allKeys.Add(key);
-                }
-
-                foreach (var key in allKeys)
-                {
-                    if (ignored.Contains(key))
+                    if (element.ValueKind == JsonValueKind.Object)
                     {
-                        continue;
-                    }
+                        var propList = new List<(string Name, JsonElement Value)>();
+                        foreach (var prop in element.EnumerateObject())
+                        {
+                            propList.Add((prop.Name, prop.Value));
+                        }
 
-                    var childPath = BuildPropertyPath(path, key);
-                    var inBaseline = bProps.TryGetValue(key, out var bVal);
-                    var inCandidate = cProps.TryGetValue(key, out var cVal);
+                        var names = new List<string>(propList.Count);
+                        var children = new List<JsonElement>(propList.Count);
+                        foreach (var (name, val) in propList)
+                        {
+                            names.Add(name);
+                            children.Add(val);
+                        }
 
-                    if (inBaseline && !inCandidate)
-                    {
-                        diffs.Add(new JsonFieldDiff(childPath, "Removed", FormatElement(bVal), null));
-                    }
-                    else if (!inBaseline && inCandidate)
-                    {
-                        diffs.Add(new JsonFieldDiff(childPath, "Added", null, FormatElement(cVal)));
-                    }
-                    else if (inBaseline && inCandidate)
-                    {
-                        DiffElement(bVal, cVal, childPath, ignored, diffs);
-                    }
-                }
-                break;
-            }
-
-            case JsonValueKind.Array:
-            {
-                var bLen = baseline.GetArrayLength();
-                var cLen = candidate.GetArrayLength();
-                var maxLen = Math.Max(bLen, cLen);
-
-                for (var i = 0; i < maxLen; i++)
-                {
-                    var childPath = $"{path}[{i}]";
-                    if (i >= bLen)
-                    {
-                        diffs.Add(new JsonFieldDiff(childPath, "Added", null, FormatElement(candidate[i])));
-                    }
-                    else if (i >= cLen)
-                    {
-                        diffs.Add(new JsonFieldDiff(childPath, "Removed", FormatElement(baseline[i]), null));
+                        frame.PropertyNames = names;
+                        frame.Children = children;
+                        frame.ChildHashes = new string[children.Count];
                     }
                     else
                     {
-                        DiffElement(baseline[i], candidate[i], childPath, ignored, diffs);
+                        var len = element.GetArrayLength();
+                        var children = new List<JsonElement>(len);
+                        foreach (var item in element.EnumerateArray())
+                        {
+                            children.Add(item);
+                        }
+
+                        frame.Children = children;
+                        frame.ChildHashes = new string[children.Count];
                     }
                 }
-                break;
-            }
 
-            case JsonValueKind.String:
-            {
-                var bStr = baseline.GetString();
-                var cStr = candidate.GetString();
-                if (!string.Equals(bStr, cStr, StringComparison.Ordinal))
+                if (frame.NextChild < frame.Children.Count)
                 {
-                    diffs.Add(new JsonFieldDiff(path, "ValueChanged", bStr, cStr));
+                    var slot = frame.NextChild++;
+                    stack.Push(new HashFrame(frame.Children[slot], frame, slot));
+                    continue;
                 }
-                break;
-            }
 
-            case JsonValueKind.Number:
-            {
-                if (!NumbersEqual(baseline, candidate))
+                string containerHash;
+                if (element.ValueKind == JsonValueKind.Object)
                 {
-                    diffs.Add(new JsonFieldDiff(path, "ValueChanged", baseline.GetRawText(), candidate.GetRawText()));
+                    // Last-write-wins for duplicate keys while sorting deterministically by key.
+                    var props = new SortedDictionary<string, string>(StringComparer.Ordinal);
+                    for (var i = 0; i < frame.PropertyNames!.Count; i++)
+                    {
+                        props[frame.PropertyNames[i]] = frame.ChildHashes![i];
+                    }
+
+                    var sb = new StringBuilder("O{");
+                    foreach (var (name, childHash) in props)
+                    {
+                        sb.Append(name.Length)
+                          .Append(':')
+                          .Append(name)
+                          .Append('=')
+                          .Append(childHash)
+                          .Append(';');
+                    }
+                    sb.Append('}');
+                    containerHash = Sha256Hex(sb.ToString());
                 }
-                break;
+                else
+                {
+                    var sb = new StringBuilder("A[");
+                    for (var i = 0; i < frame.ChildHashes!.Length; i++)
+                    {
+                        sb.Append(i)
+                          .Append(':')
+                          .Append(frame.ChildHashes[i])
+                          .Append(';');
+                    }
+                    sb.Append(']');
+                    containerHash = Sha256Hex(sb.ToString());
+                }
+
+                stack.Pop();
+                if (frame.Parent is null)
+                {
+                    rootHash = containerHash;
+                }
+                else
+                {
+                    frame.Parent.ChildHashes![frame.ParentSlot] = containerHash;
+                }
+                continue;
             }
 
-            case JsonValueKind.Null:
-            case JsonValueKind.Undefined:
-                break;
+            var leafHash = element.ValueKind switch
+            {
+                JsonValueKind.String => Sha256Hex($"S:{element.GetString()}"),
+                JsonValueKind.Number => Sha256Hex($"N:{CanonicalizeNumber(element)}"),
+                JsonValueKind.True => Sha256Hex("B:true"),
+                JsonValueKind.False => Sha256Hex("B:false"),
+                JsonValueKind.Null or JsonValueKind.Undefined => Sha256Hex("NULL"),
+                _ => Sha256Hex($"U:{element.GetRawText()}")
+            };
+
+            stack.Pop();
+            if (frame.Parent is null)
+            {
+                rootHash = leafHash;
+            }
+            else
+            {
+                frame.Parent.ChildHashes![frame.ParentSlot] = leafHash;
+            }
+        }
+
+        return rootHash;
+    }
+
+    private readonly struct DiffWorkItem
+    {
+        public bool IsEmit { get; }
+        public JsonFieldDiff? Diff { get; }
+        public JsonElement Baseline { get; }
+        public JsonElement Candidate { get; }
+        public string Path { get; }
+
+        private DiffWorkItem(bool isEmit, JsonFieldDiff? diff, JsonElement baseline, JsonElement candidate, string path)
+        {
+            IsEmit = isEmit;
+            Diff = diff;
+            Baseline = baseline;
+            Candidate = candidate;
+            Path = path;
+        }
+
+        public static DiffWorkItem Emit(JsonFieldDiff diff) => new(true, diff, default, default, string.Empty);
+        public static DiffWorkItem Compare(JsonElement baseline, JsonElement candidate, string path) => new(false, null, baseline, candidate, path);
+    }
+
+    private static void DiffElement(
+        JsonElement rootBaseline,
+        JsonElement rootCandidate,
+        string rootPath,
+        HashSet<string> ignored,
+        List<JsonFieldDiff> diffs)
+    {
+        var stack = new Stack<DiffWorkItem>();
+        stack.Push(DiffWorkItem.Compare(rootBaseline, rootCandidate, rootPath));
+        var pending = new List<DiffWorkItem>();
+
+        while (stack.Count > 0)
+        {
+            var item = stack.Pop();
+            if (item.IsEmit)
+            {
+                diffs.Add(item.Diff!);
+                continue;
+            }
+
+            var baseline = item.Baseline;
+            var candidate = item.Candidate;
+            var path = item.Path;
+
+            if (IsBoolean(baseline.ValueKind) && IsBoolean(candidate.ValueKind))
+            {
+                if (baseline.ValueKind != candidate.ValueKind)
+                {
+                    diffs.Add(new JsonFieldDiff(path, "ValueChanged", FormatElement(baseline), FormatElement(candidate)));
+                }
+                continue;
+            }
+
+            if (baseline.ValueKind != candidate.ValueKind)
+            {
+                diffs.Add(new JsonFieldDiff(path, "TypeChanged", FormatElement(baseline), FormatElement(candidate)));
+                continue;
+            }
+
+            switch (baseline.ValueKind)
+            {
+                case JsonValueKind.Object:
+                {
+                    var bProps = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                    foreach (var prop in baseline.EnumerateObject())
+                    {
+                        bProps[prop.Name] = prop.Value;
+                    }
+
+                    var cProps = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                    foreach (var prop in candidate.EnumerateObject())
+                    {
+                        cProps[prop.Name] = prop.Value;
+                    }
+
+                    var allKeys = new SortedSet<string>(bProps.Keys, StringComparer.Ordinal);
+                    foreach (var key in cProps.Keys)
+                    {
+                        allKeys.Add(key);
+                    }
+
+                    pending.Clear();
+                    foreach (var key in allKeys)
+                    {
+                        if (ignored.Contains(key))
+                        {
+                            continue;
+                        }
+
+                        var childPath = BuildPropertyPath(path, key);
+                        var inBaseline = bProps.TryGetValue(key, out var bVal);
+                        var inCandidate = cProps.TryGetValue(key, out var cVal);
+
+                        if (inBaseline && !inCandidate)
+                        {
+                            pending.Add(DiffWorkItem.Emit(new JsonFieldDiff(childPath, "Removed", FormatElement(bVal), null)));
+                        }
+                        else if (!inBaseline && inCandidate)
+                        {
+                            pending.Add(DiffWorkItem.Emit(new JsonFieldDiff(childPath, "Added", null, FormatElement(cVal))));
+                        }
+                        else if (inBaseline && inCandidate)
+                        {
+                            pending.Add(DiffWorkItem.Compare(bVal, cVal, childPath));
+                        }
+                    }
+
+                    for (var i = pending.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(pending[i]);
+                    }
+                    break;
+                }
+
+                case JsonValueKind.Array:
+                {
+                    var bLen = baseline.GetArrayLength();
+                    var cLen = candidate.GetArrayLength();
+                    var maxLen = Math.Max(bLen, cLen);
+
+                    pending.Clear();
+                    for (var i = 0; i < maxLen; i++)
+                    {
+                        var childPath = $"{path}[{i}]";
+                        if (i >= bLen)
+                        {
+                            pending.Add(DiffWorkItem.Emit(new JsonFieldDiff(childPath, "Added", null, FormatElement(candidate[i]))));
+                        }
+                        else if (i >= cLen)
+                        {
+                            pending.Add(DiffWorkItem.Emit(new JsonFieldDiff(childPath, "Removed", FormatElement(baseline[i]), null)));
+                        }
+                        else
+                        {
+                            pending.Add(DiffWorkItem.Compare(baseline[i], candidate[i], childPath));
+                        }
+                    }
+
+                    for (var i = pending.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(pending[i]);
+                    }
+                    break;
+                }
+
+                case JsonValueKind.String:
+                {
+                    var bStr = baseline.GetString();
+                    var cStr = candidate.GetString();
+                    if (!string.Equals(bStr, cStr, StringComparison.Ordinal))
+                    {
+                        diffs.Add(new JsonFieldDiff(path, "ValueChanged", FormatElement(baseline), FormatElement(candidate)));
+                    }
+                    break;
+                }
+
+                case JsonValueKind.Number:
+                {
+                    if (!NumbersEqual(baseline, candidate))
+                    {
+                        diffs.Add(new JsonFieldDiff(path, "ValueChanged", baseline.GetRawText(), candidate.GetRawText()));
+                    }
+                    break;
+                }
+
+                case JsonValueKind.Null:
+                case JsonValueKind.Undefined:
+                    break;
+            }
         }
     }
 
@@ -288,7 +431,7 @@ public static class StructuralJsonDiffer
     {
         try
         {
-            document = JsonDocument.Parse(json);
+            document = JsonDocument.Parse(json, ParseOptions);
             return true;
         }
         catch (JsonException)
@@ -301,60 +444,98 @@ public static class StructuralJsonDiffer
     private static bool IsBoolean(JsonValueKind kind) =>
         kind is JsonValueKind.True or JsonValueKind.False;
 
-    private static string BuildPropertyPath(string parentPath, string key)
+    private static bool IsValidDotIdentifier(string key)
     {
-        var needsBracket = key.Length == 0 || key.Any(ch => ch is '.' or '[' or ']' || char.IsWhiteSpace(ch));
-        if (needsBracket)
+        if (key.Length == 0)
         {
-            var escaped = key.Replace("'", "\\'", StringComparison.Ordinal);
-            return $"{parentPath}['{escaped}']";
+            return false;
         }
 
-        return $"{parentPath}.{key}";
+        var first = key[0];
+        if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_'))
+        {
+            return false;
+        }
+
+        for (var i = 1; i < key.Length; i++)
+        {
+            var ch = key[i];
+            var ok = (ch >= 'A' && ch <= 'Z') ||
+                     (ch >= 'a' && ch <= 'z') ||
+                     (ch >= '0' && ch <= '9') ||
+                     ch == '_';
+            if (!ok)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string BuildPropertyPath(string parentPath, string key)
+    {
+        if (IsValidDotIdentifier(key))
+        {
+            return $"{parentPath}.{key}";
+        }
+
+        var escaped = key
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("'", "\\'", StringComparison.Ordinal)
+            .Replace("\r", "\\r", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal)
+            .Replace("\t", "\\t", StringComparison.Ordinal);
+
+        return $"{parentPath}['{escaped}']";
     }
 
     private static string FormatElement(JsonElement element) => element.ValueKind switch
     {
-        JsonValueKind.String => element.GetString() ?? string.Empty,
+        JsonValueKind.String => JsonSerializer.Serialize(element.GetString() ?? string.Empty),
         JsonValueKind.Null => "null",
         JsonValueKind.True => "true",
         JsonValueKind.False => "false",
         _ => element.GetRawText()
     };
 
-    private static string CanonicalizeNumber(JsonElement element)
+    private static (bool IsDecimal, decimal DecVal, string Canonical) InspectNumber(JsonElement element)
     {
-        if (element.TryGetInt64(out var intVal))
+        if (element.TryGetDecimal(out var decVal))
         {
-            return intVal.ToString(CultureInfo.InvariantCulture);
+            if (decVal == 0m)
+            {
+                return (true, 0m, "0");
+            }
+
+            return (true, decVal, decVal.ToString("0.############################", CultureInfo.InvariantCulture));
         }
 
-        if (element.TryGetDouble(out var dblVal) && !double.IsNaN(dblVal) && !double.IsInfinity(dblVal))
+        if (element.TryGetDouble(out var dblVal) && double.IsFinite(dblVal))
         {
-            return dblVal.ToString("G15", CultureInfo.InvariantCulture);
+            if (dblVal == 0.0)
+            {
+                dblVal = 0.0;
+            }
+
+            return (false, 0m, dblVal.ToString("G17", CultureInfo.InvariantCulture));
         }
 
-        return element.GetRawText();
+        return (false, 0m, element.GetRawText());
     }
+
+    private static string CanonicalizeNumber(JsonElement element) => InspectNumber(element).Canonical;
 
     private static bool NumbersEqual(JsonElement a, JsonElement b)
     {
-        if (a.TryGetInt64(out var aLong) && b.TryGetInt64(out var bLong))
+        var na = InspectNumber(a);
+        var nb = InspectNumber(b);
+        if (na.IsDecimal && nb.IsDecimal)
         {
-            return aLong == bLong;
+            return na.DecVal == nb.DecVal;
         }
 
-        if (a.TryGetDecimal(out var aDec) && b.TryGetDecimal(out var bDec))
-        {
-            return aDec == bDec;
-        }
-
-        if (a.TryGetDouble(out var aDbl) && b.TryGetDouble(out var bDbl))
-        {
-            return Math.Abs(aDbl - bDbl) <= 1e-12 * Math.Max(1.0, Math.Max(Math.Abs(aDbl), Math.Abs(bDbl)));
-        }
-
-        return string.Equals(a.GetRawText(), b.GetRawText(), StringComparison.Ordinal);
+        return string.Equals(na.Canonical, nb.Canonical, StringComparison.Ordinal);
     }
 
     private static string Sha256Hex(string input)

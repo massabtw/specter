@@ -145,6 +145,9 @@ export default function LineageCanvasGraph({
   const pairSetRef = useRef<Set<string>>(new Set());
 
   const cameraRef = useRef<CameraState>({ offsetX: 0, offsetY: 0, scale: 1 });
+  const hasInitializedCameraRef = useRef(false);
+  const dprRef = useRef<number>(1);
+  const wakeRenderRef = useRef<() => void>(() => {});
   const sizeRef = useRef<{ width: number; height: number }>({
     width: 800,
     height: 520,
@@ -194,12 +197,17 @@ export default function LineageCanvasGraph({
   );
   lineageRef.current = lineage;
 
+  useEffect(() => {
+    wakeRenderRef.current();
+  }, [selectedNodeId, impactedNodeIds, edges]);
+
   const fitToView = useCallback(() => {
     const list = simNodesRef.current;
     const { width, height } = sizeRef.current;
     if (list.length === 0 || width <= 0 || height <= 0) {
       cameraRef.current = { offsetX: width / 2, offsetY: height / 2, scale: 1 };
       setZoomPercent(100);
+      wakeRenderRef.current();
       return;
     }
 
@@ -231,6 +239,7 @@ export default function LineageCanvasGraph({
       offsetY: height / 2 - centerY * clampedScale,
     };
     setZoomPercent(Math.round(clampedScale * 100));
+    wakeRenderRef.current();
   }, []);
 
   // Synchronize graph data into physics simulation
@@ -241,6 +250,9 @@ export default function LineageCanvasGraph({
       pairSet.add(`${e.sourceId}=>${e.targetId}`);
     }
     pairSetRef.current = pairSet;
+
+    hoveredIdRef.current = null;
+    setHoveredNode(null);
 
     const prevMap = simNodeMapRef.current;
     const laneGroups = new Map<StackLayer, HypergraphNode[]>();
@@ -297,9 +309,11 @@ export default function LineageCanvasGraph({
 
     simNodesRef.current = nextNodes;
     simNodeMapRef.current = nextMap;
+    wakeRenderRef.current();
 
     if (newNodeCount > 0) {
       alphaRef.current = 1;
+      wakeRenderRef.current();
       // Fit view smoothly once layout settles slightly
       const timer = window.setTimeout(() => {
         fitToView();
@@ -316,12 +330,14 @@ export default function LineageCanvasGraph({
 
     const updateSize = () => {
       const rect = container.getBoundingClientRect();
-      const width = Math.max(240, Math.floor(rect.width));
-      const height = Math.max(260, Math.floor(rect.height));
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const width = Math.floor(rect.width);
+      const height = Math.floor(rect.height);
       const prev = sizeRef.current;
       sizeRef.current = { width, height };
 
-      if (cameraRef.current.offsetX === 0 && cameraRef.current.offsetY === 0) {
+      if (!hasInitializedCameraRef.current) {
+        hasInitializedCameraRef.current = true;
         cameraRef.current.offsetX = width / 2;
         cameraRef.current.offsetY = height / 2;
       } else {
@@ -332,11 +348,11 @@ export default function LineageCanvasGraph({
       const canvas = canvasRef.current;
       if (canvas) {
         const dpr = window.devicePixelRatio || 1;
+        dprRef.current = dpr;
         canvas.width = Math.floor(width * dpr);
         canvas.height = Math.floor(height * dpr);
-        canvas.style.width = `${width}px`;
-        canvas.style.height = `${height}px`;
       }
+      wakeRenderRef.current();
     };
 
     updateSize();
@@ -366,21 +382,33 @@ export default function LineageCanvasGraph({
       cam.offsetX = sx - wx * nextScale;
       cam.offsetY = sy - wy * nextScale;
       setZoomPercent(Math.round(nextScale * 100));
+      wakeRenderRef.current();
     };
 
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
   }, []);
 
-  // Main 60fps physics & rendering loop
+  // Main physics & wake-on-demand rendering loop
   useEffect(() => {
     let rafId = 0;
+    let rafScheduled = false;
     let dashTick = 0;
+
+    const scheduleFrame = () => {
+      if (rafScheduled || typeof document === "undefined" || document.hidden) {
+        return;
+      }
+      rafScheduled = true;
+      rafId = requestAnimationFrame(renderFrame);
+    };
+
+    wakeRenderRef.current = scheduleFrame;
 
     const stepPhysics = () => {
       const list = simNodesRef.current;
       const count = list.length;
-      if (count === 0 || physicsPausedRef.current) return;
+      if (count === 0 || physicsPausedRef.current || alphaRef.current <= 0) return;
 
       const alpha = alphaRef.current;
       const draggedId =
@@ -465,7 +493,7 @@ export default function LineageCanvasGraph({
         n.y += n.vy;
       }
 
-      alphaRef.current = Math.max(0.015, alpha * 0.992);
+      alphaRef.current = alpha < 0.005 ? 0 : alpha * 0.992;
     };
 
     const drawArrowhead = (
@@ -490,22 +518,28 @@ export default function LineageCanvasGraph({
     };
 
     const renderFrame = (timeMs: number) => {
+      rafScheduled = false;
       stepPhysics();
       dashTick = (dashTick + 0.65) % 24;
 
       const canvas = canvasRef.current;
       if (!canvas) {
-        rafId = requestAnimationFrame(renderFrame);
         return;
       }
       const ctx = canvas.getContext("2d");
       if (!ctx) {
-        rafId = requestAnimationFrame(renderFrame);
         return;
       }
 
       const { width, height } = sizeRef.current;
       const dpr = window.devicePixelRatio || 1;
+      const expectedW = Math.floor(width * dpr);
+      const expectedH = Math.floor(height * dpr);
+      if (dpr !== dprRef.current || canvas.width !== expectedW || canvas.height !== expectedH) {
+        dprRef.current = dpr;
+        canvas.width = expectedW;
+        canvas.height = expectedH;
+      }
       ctx.save();
       ctx.scale(dpr, dpr);
 
@@ -783,11 +817,34 @@ export default function LineageCanvasGraph({
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(renderFrame);
+
+      const hasActiveAnimation =
+        simNodesRef.current.length > 0 &&
+        ((alphaRef.current > 0 && !physicsPausedRef.current) ||
+          dragStateRef.current.mode !== "none" ||
+          selectedIdRef.current !== null ||
+          simNodesRef.current.some((n) => n.data.hasError));
+
+      if (hasActiveAnimation) {
+        scheduleFrame();
+      }
     };
 
-    rafId = requestAnimationFrame(renderFrame);
-    return () => cancelAnimationFrame(rafId);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        scheduleFrame();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    scheduleFrame();
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      wakeRenderRef.current = () => {};
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+      }
+    };
   }, []);
 
   const hitTestNode = (screenX: number, screenY: number): SimNode | null => {
@@ -863,6 +920,7 @@ export default function LineageCanvasGraph({
       drag.movedDistance += Math.hypot(x - drag.lastScreenX, y - drag.lastScreenY);
       drag.lastScreenX = x;
       drag.lastScreenY = y;
+      wakeRenderRef.current();
       return;
     }
 
@@ -874,6 +932,7 @@ export default function LineageCanvasGraph({
       drag.movedDistance += Math.hypot(dx, dy);
       drag.lastScreenX = x;
       drag.lastScreenY = y;
+      wakeRenderRef.current();
       return;
     }
 
@@ -882,6 +941,7 @@ export default function LineageCanvasGraph({
     if (nextHoverId !== hoveredIdRef.current) {
       hoveredIdRef.current = nextHoverId;
       setHoveredNode(hit ? hit.data : null);
+      wakeRenderRef.current();
     }
   };
 
@@ -901,6 +961,24 @@ export default function LineageCanvasGraph({
 
     dragStateRef.current.mode = "none";
     dragStateRef.current.nodeId = null;
+    wakeRenderRef.current();
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    dragStateRef.current.mode = "none";
+    dragStateRef.current.nodeId = null;
+    wakeRenderRef.current();
+  };
+
+  const handlePointerLeave = () => {
+    if (hoveredIdRef.current !== null) {
+      hoveredIdRef.current = null;
+      setHoveredNode(null);
+      wakeRenderRef.current();
+    }
   };
 
   const zoomBy = (factor: number) => {
@@ -915,12 +993,14 @@ export default function LineageCanvasGraph({
     cam.offsetX = cx - wx * nextScale;
     cam.offsetY = cy - wy * nextScale;
     setZoomPercent(Math.round(nextScale * 100));
+    wakeRenderRef.current();
   };
 
   const reheatLayout = () => {
     alphaRef.current = 1;
     physicsPausedRef.current = false;
     setPhysicsPaused(false);
+    wakeRenderRef.current();
   };
 
   const togglePhysics = () => {
@@ -930,11 +1010,16 @@ export default function LineageCanvasGraph({
     if (!next && alphaRef.current < 0.1) {
       alphaRef.current = 0.35;
     }
+    wakeRenderRef.current();
   };
 
-  const selectedSimNode = selectedNodeId
-    ? simNodeMapRef.current.get(selectedNodeId)?.data ?? null
-    : null;
+  const selectedSimNode = useMemo(
+    () =>
+      selectedNodeId
+        ? nodes.find((n) => n.id === selectedNodeId) ?? null
+        : null,
+    [nodes, selectedNodeId]
+  );
 
   return (
     <div className="relative flex h-full min-h-[460px] w-full flex-col overflow-hidden rounded-xl border border-[#1F293D] bg-[#080B12]">
@@ -1022,7 +1107,8 @@ export default function LineageCanvasGraph({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onPointerLeave={handlePointerLeave}
           className={`block h-full w-full touch-none ${
             hoveredNode ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"
           }`}

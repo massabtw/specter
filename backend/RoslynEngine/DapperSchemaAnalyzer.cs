@@ -101,7 +101,7 @@ public sealed class DapperSchemaAnalyzer
         foreach (var (filePath, tree) in trees)
         {
             var root = tree.GetRoot();
-            var fileConstants = ConstantStringFolder.ExtractConstants(root, repoConstants);
+            var fileConstants = ConstantStringFolder.ExtractConstants(root, repoConstants, includeMethodLocals: false);
 
             foreach (var inv in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
             {
@@ -253,15 +253,24 @@ public sealed class DapperSchemaAnalyzer
     private static Dictionary<string, string> BuildRepositoryConstants(IReadOnlyList<(string FilePath, SyntaxTree Tree)> trees)
     {
         var all = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (_, tree) in trees)
+        for (var pass = 0; pass < trees.Count + 2; pass++)
         {
-            var extracted = ConstantStringFolder.ExtractConstants(tree.GetRoot());
-            foreach (var kv in extracted)
+            var beforeCount = all.Count;
+            foreach (var (_, tree) in trees)
             {
-                if (kv.Key.Contains('.'))
+                var extracted = ConstantStringFolder.ExtractConstants(tree.GetRoot(), all, includeMethodLocals: false);
+                foreach (var kv in extracted)
                 {
-                    all.TryAdd(kv.Key, kv.Value);
+                    if (kv.Key.Contains('.'))
+                    {
+                        all[kv.Key] = kv.Value;
+                    }
                 }
+            }
+
+            if (all.Count == beforeCount)
+            {
+                break;
             }
         }
         return all;
@@ -273,7 +282,8 @@ public sealed class DapperSchemaAnalyzer
     {
         var constants = new Dictionary<string, string>(fileConstants, StringComparer.Ordinal);
 
-        SyntaxNode? scope = callNode.FirstAncestorOrSelf<MethodDeclarationSyntax>()
+        SyntaxNode? scope = callNode.FirstAncestorOrSelf<BaseMethodDeclarationSyntax>()
+            ?? (SyntaxNode?)callNode.FirstAncestorOrSelf<AccessorDeclarationSyntax>()
             ?? (SyntaxNode?)callNode.FirstAncestorOrSelf<LocalFunctionStatementSyntax>()
             ?? callNode.FirstAncestorOrSelf<CompilationUnitSyntax>();
 
@@ -282,14 +292,68 @@ public sealed class DapperSchemaAnalyzer
             return constants;
         }
 
-        var localConsts = ConstantStringFolder.ExtractConstants(scope, constants);
-        foreach (var kv in localConsts)
+        // Remove any file/class constants shadowed by runtime parameters in enclosing methods/lambdas.
+        foreach (var ancestor in callNode.Ancestors())
         {
-            constants[kv.Key] = kv.Value;
+            switch (ancestor)
+            {
+                case BaseMethodDeclarationSyntax bm:
+                    foreach (var p in bm.ParameterList.Parameters)
+                    {
+                        constants.Remove(p.Identifier.ValueText);
+                    }
+                    break;
+                case LocalFunctionStatementSyntax lf:
+                    foreach (var p in lf.ParameterList.Parameters)
+                    {
+                        constants.Remove(p.Identifier.ValueText);
+                    }
+                    break;
+                case ParenthesizedLambdaExpressionSyntax pl:
+                    foreach (var p in pl.ParameterList.Parameters)
+                    {
+                        constants.Remove(p.Identifier.ValueText);
+                    }
+                    break;
+                case SimpleLambdaExpressionSyntax sl:
+                    constants.Remove(sl.Parameter.Identifier.ValueText);
+                    break;
+            }
+
+            if (ancestor == scope)
+            {
+                break;
+            }
         }
 
-        // Also resolve effectively-constant local string/var variables declared prior to callNode
-        // that are never reassigned inside the scope.
+        // Also remove enclosing C# 12 primary constructor / record positional parameters from constant folding.
+        foreach (var enclosingType in callNode.Ancestors().OfType<TypeDeclarationSyntax>())
+        {
+            if (enclosingType.ParameterList is not null)
+            {
+                foreach (var p in enclosingType.ParameterList.Parameters)
+                {
+                    constants.Remove(p.Identifier.ValueText);
+                }
+            }
+        }
+
+        // Collect ancestor blocks from outer to inner so inner declarations shadow outer ones
+        // and sibling if-blocks do not leak into each other.
+        var ancestorBlocks = new List<BlockSyntax>();
+        foreach (var ancestor in callNode.Ancestors())
+        {
+            if (ancestor is BlockSyntax block)
+            {
+                ancestorBlocks.Add(block);
+            }
+            if (ancestor == scope)
+            {
+                break;
+            }
+        }
+        ancestorBlocks.Reverse();
+
         var reassignedLocals = new HashSet<string>(StringComparer.Ordinal);
         foreach (var assign in scope.DescendantNodes().OfType<AssignmentExpressionSyntax>())
         {
@@ -299,24 +363,52 @@ public sealed class DapperSchemaAnalyzer
             }
         }
 
-        foreach (var local in scope.DescendantNodes().OfType<LocalDeclarationStatementSyntax>())
+        IEnumerable<LocalDeclarationStatementSyntax> visibleLocals = ancestorBlocks.Count > 0
+            ? ancestorBlocks.SelectMany(b => b.Statements.OfType<LocalDeclarationStatementSyntax>())
+            : (scope is CompilationUnitSyntax unit
+                ? unit.Members.OfType<GlobalStatementSyntax>().Select(g => g.Statement).OfType<LocalDeclarationStatementSyntax>()
+                : []);
+
+        foreach (var local in visibleLocals)
         {
-            if (local.IsConst || local.SpanStart >= callNode.SpanStart)
+            if (local.SpanStart >= callNode.SpanStart)
             {
+                continue;
+            }
+
+            if (local.IsConst)
+            {
+                foreach (var variable in local.Declaration.Variables)
+                {
+                    var name = variable.Identifier.ValueText;
+                    if (variable.Initializer is null)
+                    {
+                        constants.Remove(name);
+                        continue;
+                    }
+
+                    var folded = ConstantStringFolder.TryFold(variable.Initializer.Value, constants);
+                    if (folded is not null)
+                    {
+                        constants[name] = folded;
+                    }
+                    else
+                    {
+                        constants.Remove(name);
+                    }
+                }
                 continue;
             }
 
             var typeStr = local.Declaration.Type.ToString().Trim();
-            if (typeStr is not ("string" or "var" or "String" or "System.String"))
-            {
-                continue;
-            }
+            var isStringOrVar = typeStr is "string" or "var" or "String" or "System.String";
 
             foreach (var variable in local.Declaration.Variables)
             {
                 var name = variable.Identifier.ValueText;
-                if (reassignedLocals.Contains(name) || variable.Initializer is null)
+                if (!isStringOrVar || reassignedLocals.Contains(name) || variable.Initializer is null)
                 {
+                    constants.Remove(name);
                     continue;
                 }
 
@@ -324,6 +416,11 @@ public sealed class DapperSchemaAnalyzer
                 if (folded is not null)
                 {
                     constants[name] = folded;
+                    constants[$"__local:{local.SpanStart}:{name}"] = folded;
+                }
+                else
+                {
+                    constants.Remove(name);
                 }
             }
         }
@@ -335,9 +432,40 @@ public sealed class DapperSchemaAnalyzer
 
     #region DTO Extraction
 
+    private sealed class MutableDtoEntry
+    {
+        public required string Name { get; init; }
+        public required string FilePath { get; init; }
+        public required int LineNumber { get; init; }
+        public List<CSharpPropertyInfo> Properties { get; } = [];
+        public HashSet<string> SeenPropNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<string> BaseTypes { get; } = [];
+    }
+
+    internal static HashSet<string> ExtractEnumNames(string repoPath)
+    {
+        var enums = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(repoPath) || !Directory.Exists(repoPath))
+        {
+            return enums;
+        }
+
+        foreach (var file in EnumerateCSharpFiles(repoPath))
+        {
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file);
+            foreach (var enumDecl in tree.GetRoot().DescendantNodes().OfType<EnumDeclarationSyntax>())
+            {
+                enums.Add(enumDecl.Identifier.ValueText);
+            }
+        }
+
+        return enums;
+    }
+
     private static List<CSharpDtoInfo> ExtractDtos(IReadOnlyList<(string FilePath, SyntaxTree Tree)> trees)
     {
-        var dtos = new List<CSharpDtoInfo>();
+        var entriesByName = new Dictionary<string, MutableDtoEntry>(StringComparer.Ordinal);
+        var orderedNames = new List<string>();
 
         foreach (var (filePath, tree) in trees)
         {
@@ -354,8 +482,33 @@ public sealed class DapperSchemaAnalyzer
                     continue;
                 }
 
-                var props = new List<CSharpPropertyInfo>();
-                var seenPropNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var typeName = typeDecl.Identifier.ValueText;
+                if (!entriesByName.TryGetValue(typeName, out var entry))
+                {
+                    var lineNumber = tree.GetLineSpan(typeDecl.Span).StartLinePosition.Line + 1;
+                    entry = new MutableDtoEntry
+                    {
+                        Name = typeName,
+                        FilePath = filePath,
+                        LineNumber = lineNumber
+                    };
+                    entriesByName[typeName] = entry;
+                    orderedNames.Add(typeName);
+                }
+
+                if (typeDecl.BaseList is not null)
+                {
+                    foreach (var bt in typeDecl.BaseList.Types)
+                    {
+                        var baseName = CleanSimpleTypeName(bt.Type);
+                        if (!string.IsNullOrWhiteSpace(baseName) &&
+                            !string.Equals(baseName, typeName, StringComparison.Ordinal) &&
+                            !entry.BaseTypes.Contains(baseName, StringComparer.Ordinal))
+                        {
+                            entry.BaseTypes.Add(baseName);
+                        }
+                    }
+                }
 
                 foreach (var prop in typeDecl.Members.OfType<PropertyDeclarationSyntax>())
                 {
@@ -366,7 +519,7 @@ public sealed class DapperSchemaAnalyzer
                     }
 
                     var propName = prop.Identifier.ValueText;
-                    if (!seenPropNames.Add(propName))
+                    if (!entry.SeenPropNames.Add(propName))
                     {
                         continue;
                     }
@@ -374,12 +527,15 @@ public sealed class DapperSchemaAnalyzer
                     var isNullable = IsTypeNullable(prop.Type);
                     var isRequired = prop.Modifiers.Any(SyntaxKind.RequiredKeyword) ||
                                      HasRequiredAttribute(prop.AttributeLists);
+                    var (jsonName, isJsonIgnored) = ExtractJsonPropertyMetadata(prop.AttributeLists);
 
-                    props.Add(new CSharpPropertyInfo(
+                    entry.Properties.Add(new CSharpPropertyInfo(
                         Name: propName,
                         TypeName: prop.Type.ToString().Trim(),
                         IsNullable: isNullable,
-                        IsRequired: isRequired));
+                        IsRequired: isRequired,
+                        JsonName: jsonName,
+                        IsJsonIgnored: isJsonIgnored));
                 }
 
                 if (typeDecl is RecordDeclarationSyntax rec && rec.ParameterList is not null)
@@ -392,37 +548,125 @@ public sealed class DapperSchemaAnalyzer
                         }
 
                         var paramName = param.Identifier.ValueText;
-                        if (!seenPropNames.Add(paramName))
+                        if (!entry.SeenPropNames.Add(paramName))
                         {
                             continue;
                         }
 
                         var isNullable = IsTypeNullable(param.Type);
                         var isRequired = HasRequiredAttribute(param.AttributeLists);
+                        var (jsonName, isJsonIgnored) = ExtractJsonPropertyMetadata(param.AttributeLists);
 
-                        props.Add(new CSharpPropertyInfo(
+                        entry.Properties.Add(new CSharpPropertyInfo(
                             Name: paramName,
                             TypeName: param.Type.ToString().Trim(),
                             IsNullable: isNullable,
-                            IsRequired: isRequired));
+                            IsRequired: isRequired,
+                            JsonName: jsonName,
+                            IsJsonIgnored: isJsonIgnored));
                     }
                 }
-
-                if (props.Count == 0)
-                {
-                    continue;
-                }
-
-                var lineNumber = tree.GetLineSpan(typeDecl.Span).StartLinePosition.Line + 1;
-                dtos.Add(new CSharpDtoInfo(
-                    Name: typeDecl.Identifier.ValueText,
-                    FilePath: filePath,
-                    LineNumber: lineNumber,
-                    Properties: props));
             }
         }
 
+        // Resolve inherited properties across base classes/records with cycle guard.
+        List<CSharpPropertyInfo> ResolveProperties(string typeName, HashSet<string> visiting)
+        {
+            if (!entriesByName.TryGetValue(typeName, out var entry) || !visiting.Add(typeName))
+            {
+                return [];
+            }
+
+            try
+            {
+                var merged = new List<CSharpPropertyInfo>(entry.Properties);
+                var seen = new HashSet<string>(entry.Properties.Select(p => p.Name), StringComparer.OrdinalIgnoreCase);
+
+                foreach (var baseName in entry.BaseTypes)
+                {
+                    foreach (var inherited in ResolveProperties(baseName, visiting))
+                    {
+                        if (seen.Add(inherited.Name))
+                        {
+                            merged.Add(inherited);
+                        }
+                    }
+                }
+
+                return merged;
+            }
+            finally
+            {
+                visiting.Remove(typeName);
+            }
+        }
+
+        var dtos = new List<CSharpDtoInfo>();
+        foreach (var typeName in orderedNames)
+        {
+            var entry = entriesByName[typeName];
+            var allProps = ResolveProperties(typeName, new HashSet<string>(StringComparer.Ordinal));
+            if (allProps.Count == 0)
+            {
+                continue;
+            }
+
+            dtos.Add(new CSharpDtoInfo(
+                Name: entry.Name,
+                FilePath: entry.FilePath,
+                LineNumber: entry.LineNumber,
+                Properties: allProps));
+        }
+
         return dtos;
+    }
+
+    private static (string? JsonName, bool IsJsonIgnored) ExtractJsonPropertyMetadata(SyntaxList<AttributeListSyntax> attributeLists)
+    {
+        string? jsonName = null;
+        var isJsonIgnored = false;
+
+        foreach (var attr in attributeLists.SelectMany(al => al.Attributes))
+        {
+            var name = attr.Name switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                QualifiedNameSyntax q => q.Right.Identifier.ValueText,
+                _ => attr.Name.ToString()
+            };
+
+            if (name is "JsonPropertyName" or "JsonPropertyNameAttribute")
+            {
+                if (attr.ArgumentList is not null && attr.ArgumentList.Arguments.Count > 0)
+                {
+                    var folded = ConstantStringFolder.TryFold(attr.ArgumentList.Arguments[0].Expression);
+                    if (!string.IsNullOrWhiteSpace(folded))
+                    {
+                        jsonName = folded;
+                    }
+                }
+            }
+            else if (name is "JsonIgnore" or "JsonIgnoreAttribute")
+            {
+                if (attr.ArgumentList is null || attr.ArgumentList.Arguments.Count == 0)
+                {
+                    isJsonIgnored = true;
+                }
+                else
+                {
+                    var conditionArg = attr.ArgumentList.Arguments.FirstOrDefault(a =>
+                        a.NameEquals?.Name.Identifier.ValueText == "Condition" ||
+                        a.NameEquals is null);
+                    if (conditionArg is null ||
+                        conditionArg.Expression.ToString().Contains("Always", StringComparison.Ordinal))
+                    {
+                        isJsonIgnored = true;
+                    }
+                }
+            }
+        }
+
+        return (jsonName, isJsonIgnored);
     }
 
     private static bool IsControllerClass(TypeDeclarationSyntax typeDecl)
@@ -430,6 +674,21 @@ public sealed class DapperSchemaAnalyzer
         if (typeDecl.Identifier.ValueText.EndsWith("Controller", StringComparison.Ordinal))
         {
             return true;
+        }
+
+        foreach (var attr in typeDecl.AttributeLists.SelectMany(al => al.Attributes))
+        {
+            var attrName = attr.Name switch
+            {
+                IdentifierNameSyntax id => id.Identifier.ValueText,
+                QualifiedNameSyntax q => q.Right.Identifier.ValueText,
+                _ => attr.Name.ToString()
+            };
+
+            if (attrName is "ApiController" or "ApiControllerAttribute" or "Controller" or "ControllerAttribute")
+            {
+                return true;
+            }
         }
 
         if (typeDecl.BaseList is not null)
@@ -449,6 +708,11 @@ public sealed class DapperSchemaAnalyzer
 
     private static bool IsTypeNullable(TypeSyntax typeSyntax)
     {
+        while (typeSyntax is QualifiedNameSyntax q)
+        {
+            typeSyntax = q.Right;
+        }
+
         if (typeSyntax is NullableTypeSyntax)
         {
             return true;
@@ -689,8 +953,9 @@ public sealed class DapperSchemaAnalyzer
             }
 
             var methodUpper = string.IsNullOrWhiteSpace(ep.HttpMethod) ? "GET" : ep.HttpMethod.ToUpperInvariant();
-            var endpointLabel = $"{methodUpper} {ep.RouteTemplate}";
-            AddEdge($"cs:method:{ep.HandlerMethod}", endpointLabel, "HANDLES_ENDPOINT");
+            var normRoute = TsEngine.CrossStackContractUnifier.NormalizeRouteString(ep.RouteTemplate);
+            var endpointId = $"endpoint:{methodUpper}:{normRoute}";
+            AddEdge($"cs:method:{ep.HandlerMethod}", endpointId, "HANDLES_ENDPOINT");
         }
 
         return edges;
@@ -732,7 +997,8 @@ public sealed class DapperSchemaAnalyzer
             return false;
         }
 
-        if (inv.Expression is MemberAccessExpressionSyntax ma && ma.Name is GenericNameSyntax)
+        if ((inv.Expression is MemberAccessExpressionSyntax ma && ma.Name is GenericNameSyntax) ||
+            (inv.Expression is MemberBindingExpressionSyntax mb && mb.Name is GenericNameSyntax))
         {
             return true;
         }
@@ -784,6 +1050,15 @@ public sealed class DapperSchemaAnalyzer
             {
                 resultDtoTypeName = EndpointRouteExtractor.UnwrapDtoTypeName(gen.TypeArgumentList.Arguments[^1])
                     ?? CleanSimpleTypeName(gen.TypeArgumentList.Arguments[^1]);
+            }
+        }
+        else if (inv.Expression is MemberBindingExpressionSyntax { Name: GenericNameSyntax mbGen })
+        {
+            genericArgCount = mbGen.TypeArgumentList.Arguments.Count;
+            if (genericArgCount >= 1)
+            {
+                resultDtoTypeName = EndpointRouteExtractor.UnwrapDtoTypeName(mbGen.TypeArgumentList.Arguments[^1])
+                    ?? CleanSimpleTypeName(mbGen.TypeArgumentList.Arguments[^1]);
             }
         }
         else if (inv.Expression is GenericNameSyntax directGen)
@@ -888,7 +1163,7 @@ public sealed class DapperSchemaAnalyzer
         if (paramExpr is IdentifierNameSyntax localId)
         {
             var varName = localId.Identifier.ValueText;
-            var scope = inv.FirstAncestorOrSelf<MethodDeclarationSyntax>()
+            var scope = inv.FirstAncestorOrSelf<BaseMethodDeclarationSyntax>()
                 ?? (SyntaxNode?)inv.FirstAncestorOrSelf<LocalFunctionStatementSyntax>()
                 ?? inv.FirstAncestorOrSelf<CompilationUnitSyntax>();
 
@@ -925,17 +1200,27 @@ public sealed class DapperSchemaAnalyzer
                             var typeName = CleanSimpleTypeName(initObj.Type);
                             if (typeName == "DynamicParameters")
                             {
-                                var dynParams = ExtractDynamicParameters(varName, initObj.ArgumentList, scope, inv.SpanStart, constants);
-                                return (dynParams, true);
+                                return ExtractDynamicParameters(varName, initObj.ArgumentList, scope, inv.SpanStart, constants, dtoMap);
                             }
 
                             return ExtractObjectCreationParams(initObj.Type.ToString(), initObj.ArgumentList, initObj.Initializer, constants, dtoMap);
+                        }
+
+                        if (initExpr is ImplicitObjectCreationExpressionSyntax implObj && !local.Declaration.Type.IsVar)
+                        {
+                            var declType = CleanSimpleTypeName(local.Declaration.Type);
+                            if (declType == "DynamicParameters")
+                            {
+                                return ExtractDynamicParameters(varName, implObj.ArgumentList, scope, inv.SpanStart, constants, dtoMap);
+                            }
+
+                            return ExtractObjectCreationParams(local.Declaration.Type.ToString(), implObj.ArgumentList, implObj.Initializer, constants, dtoMap);
                         }
                     }
                 }
 
                 // Check if `varName` is a typed method parameter matching a known DTO
-                if (scope is MethodDeclarationSyntax methodDecl)
+                if (scope is BaseMethodDeclarationSyntax methodDecl)
                 {
                     var paramDecl = methodDecl.ParameterList.Parameters
                         .FirstOrDefault(p => p.Identifier.ValueText == varName);
@@ -1049,18 +1334,32 @@ public sealed class DapperSchemaAnalyzer
         return ([], false);
     }
 
-    private static List<string> ExtractDynamicParameters(
+    private static (List<string> Params, bool Known) ExtractDynamicParameters(
         string varName,
         ArgumentListSyntax? ctorArgs,
         SyntaxNode scope,
         int beforeSpanStart,
-        IReadOnlyDictionary<string, string> constants)
+        IReadOnlyDictionary<string, string> constants,
+        IReadOnlyDictionary<string, CSharpDtoInfo> dtoMap)
     {
         var names = new List<string>();
-        if (ctorArgs is not null && ctorArgs.Arguments.Count > 0 &&
-            ctorArgs.Arguments[0].Expression is AnonymousObjectCreationExpressionSyntax innerAnon)
+        var allKnown = true;
+
+        if (ctorArgs is not null && ctorArgs.Arguments.Count > 0)
         {
-            names.AddRange(ExtractAnonymousObjectProperties(innerAnon));
+            var ctorArg = ctorArgs.Arguments[0].Expression;
+            if (ctorArg is AnonymousObjectCreationExpressionSyntax innerAnon)
+            {
+                names.AddRange(ExtractAnonymousObjectProperties(innerAnon));
+            }
+            else if (TryResolveExpressionToDto(ctorArg, scope, dtoMap, out var ctorDto))
+            {
+                names.AddRange(ctorDto.Properties.Select(p => p.Name));
+            }
+            else if (!ctorArg.IsKind(SyntaxKind.NullLiteralExpression))
+            {
+                allKnown = false;
+            }
         }
 
         foreach (var inv in scope.DescendantNodes().OfType<InvocationExpressionSyntax>())
@@ -1073,23 +1372,81 @@ public sealed class DapperSchemaAnalyzer
             if (inv.Expression is MemberAccessExpressionSyntax ma &&
                 ma.Expression is IdentifierNameSyntax recv &&
                 recv.Identifier.ValueText == varName &&
-                ma.Name.Identifier.ValueText is "Add" or "AddDynamicParams" &&
                 inv.ArgumentList.Arguments.Count >= 1)
             {
-                var firstArg = inv.ArgumentList.Arguments[0].Expression;
-                var folded = ConstantStringFolder.TryFold(firstArg, constants);
-                if (!string.IsNullOrWhiteSpace(folded))
+                var mName = ma.Name.Identifier.ValueText;
+                if (mName == "Add")
                 {
-                    names.Add(folded.TrimStart('@', ':', '$'));
+                    var nameArg = FindNamedOrPositionalArgument(inv.ArgumentList.Arguments, "name", 0);
+                    var folded = nameArg is not null ? ConstantStringFolder.TryFold(nameArg, constants) : null;
+                    if (!string.IsNullOrWhiteSpace(folded))
+                    {
+                        names.Add(folded.TrimStart('@', ':', '$'));
+                    }
+                    else
+                    {
+                        allKnown = false;
+                    }
                 }
-                else if (firstArg is AnonymousObjectCreationExpressionSyntax extraAnon)
+                else if (mName == "AddDynamicParams")
                 {
-                    names.AddRange(ExtractAnonymousObjectProperties(extraAnon));
+                    var paramArg = FindNamedOrPositionalArgument(inv.ArgumentList.Arguments, "param", 0);
+                    if (paramArg is AnonymousObjectCreationExpressionSyntax extraAnon)
+                    {
+                        names.AddRange(ExtractAnonymousObjectProperties(extraAnon));
+                    }
+                    else if (paramArg is not null && TryResolveExpressionToDto(paramArg, scope, dtoMap, out var extraDto))
+                    {
+                        names.AddRange(extraDto.Properties.Select(p => p.Name));
+                    }
+                    else if (paramArg is not null && !paramArg.IsKind(SyntaxKind.NullLiteralExpression))
+                    {
+                        allKnown = false;
+                    }
                 }
             }
         }
 
-        return names.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return (names.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), allKnown);
+    }
+
+    private static bool TryResolveExpressionToDto(
+        ExpressionSyntax expr,
+        SyntaxNode scope,
+        IReadOnlyDictionary<string, CSharpDtoInfo> dtoMap,
+        out CSharpDtoInfo dto)
+    {
+        if (expr is ObjectCreationExpressionSyntax objCreate &&
+            dtoMap.TryGetValue(CleanSimpleTypeName(objCreate.Type), out dto!))
+        {
+            return true;
+        }
+
+        if (expr is IdentifierNameSyntax id)
+        {
+            var idName = id.Identifier.ValueText;
+            if (scope is BaseMethodDeclarationSyntax methodDecl)
+            {
+                var p = methodDecl.ParameterList.Parameters.FirstOrDefault(x => x.Identifier.ValueText == idName);
+                if (p?.Type is not null && dtoMap.TryGetValue(CleanSimpleTypeName(p.Type), out dto!))
+                {
+                    return true;
+                }
+            }
+
+            foreach (var local in scope.DescendantNodes().OfType<LocalDeclarationStatementSyntax>())
+            {
+                if (!local.Declaration.Type.IsVar &&
+                    local.Declaration.Variables.Any(v => v.Identifier.ValueText == idName) &&
+                    dtoMap.TryGetValue(CleanSimpleTypeName(local.Declaration.Type), out dto!))
+                {
+                    return true;
+                }
+            }
+        }
+
+        dto = null!;
+        return false;
     }
 
     #endregion
@@ -1105,15 +1462,21 @@ public sealed class DapperSchemaAnalyzer
         List<DiagnosticIssue> issues)
     {
         var projectedNames = new List<string>();
-        var hasWildcard = false;
+        var hasUnexpandedWildcard = false;
 
         foreach (var proj in parsedSql.Projections)
         {
             if (proj.ColumnName == "*")
             {
-                hasWildcard = true;
                 var expanded = ExpandWildcardColumns(proj, parsedSql, schemaByTable);
-                projectedNames.AddRange(expanded);
+                if (expanded.Count == 0)
+                {
+                    hasUnexpandedWildcard = true;
+                }
+                else
+                {
+                    projectedNames.AddRange(expanded);
+                }
                 continue;
             }
 
@@ -1156,9 +1519,8 @@ public sealed class DapperSchemaAnalyzer
             }
         }
 
-        // If wildcard was used without schema info for the table, skip SPC002 to avoid false positives.
-        var wildcardUnexpanded = hasWildcard && projectedNames.Count == 0;
-        if (wildcardUnexpanded)
+        // If any wildcard was used without schema info for its table, skip SPC002 to avoid false positives.
+        if (hasUnexpandedWildcard)
         {
             return;
         }
@@ -1307,7 +1669,20 @@ public sealed class DapperSchemaAnalyzer
                     continue;
                 }
 
-                if (TryFindTableColumns(resolvedTable, schemaByTable, out var tableCols))
+                var foundCols = TryFindTableColumns(resolvedTable, schemaByTable, out var tableCols);
+                if (!foundCols && resolvedTable.IndexOf('.') < 0)
+                {
+                    var unambiguousRef = parsedSql.ReferencedTables
+                        .Where(t => string.Equals(ShortTableName(t), resolvedTable, StringComparison.OrdinalIgnoreCase))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    if (unambiguousRef.Count == 1)
+                    {
+                        foundCols = TryFindTableColumns(unambiguousRef[0], schemaByTable, out tableCols);
+                    }
+                }
+
+                if (foundCols)
                 {
                     var match = tableCols.FirstOrDefault(c =>
                         string.Equals(c.ColumnName, colName, StringComparison.OrdinalIgnoreCase));
@@ -1371,6 +1746,9 @@ public sealed class DapperSchemaAnalyzer
         IReadOnlyList<SqlColumnSchema> schemaColumns)
     {
         var map = new Dictionary<string, List<SqlColumnSchema>>(StringComparer.OrdinalIgnoreCase);
+        var shortOwners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var ambiguousShortNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var col in schemaColumns)
         {
             if (!map.TryGetValue(col.TableName, out var list))
@@ -1383,6 +1761,20 @@ public sealed class DapperSchemaAnalyzer
             var shortName = ShortTableName(col.TableName);
             if (!string.Equals(shortName, col.TableName, StringComparison.OrdinalIgnoreCase))
             {
+                if (ambiguousShortNames.Contains(shortName))
+                {
+                    continue;
+                }
+
+                if (shortOwners.TryGetValue(shortName, out var existingOwner) &&
+                    !string.Equals(existingOwner, col.TableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    ambiguousShortNames.Add(shortName);
+                    map.Remove(shortName);
+                    continue;
+                }
+
+                shortOwners[shortName] = col.TableName;
                 if (!map.TryGetValue(shortName, out var shortList))
                 {
                     shortList = [];
@@ -1416,10 +1808,16 @@ public sealed class DapperSchemaAnalyzer
 
     private static bool IsTableReferenced(string tableName, IReadOnlyList<string> referencedTables)
     {
+        var hasSchema = tableName.IndexOf('.') >= 0;
         var shortTarget = ShortTableName(tableName);
         foreach (var t in referencedTables)
         {
-            if (string.Equals(t, tableName, StringComparison.OrdinalIgnoreCase) ||
+            if (string.Equals(t, tableName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!(hasSchema && t.IndexOf('.') >= 0) &&
                 string.Equals(ShortTableName(t), shortTarget, StringComparison.OrdinalIgnoreCase))
             {
                 return true;

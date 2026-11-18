@@ -114,6 +114,12 @@ public sealed record PredicateColumnReference(
     public string QualifiedName => string.IsNullOrEmpty(TableName)
         ? ColumnName
         : $"{TableName}.{ColumnName}";
+
+    public string SchemaQualifiedName => string.IsNullOrEmpty(TableName)
+        ? ColumnName
+        : string.IsNullOrEmpty(SchemaName)
+            ? $"{TableName}.{ColumnName}"
+            : $"{SchemaName}.{TableName}.{ColumnName}";
 }
 
 #endregion
@@ -168,7 +174,9 @@ public sealed record UnaryExpression(
 public sealed record WindowSpecification(
     IReadOnlyList<SqlExpression> PartitionBy,
     IReadOnlyList<OrderByItem> OrderBy,
-    SqlSourceSpan Span);
+    SqlSourceSpan Span,
+    IReadOnlyList<SqlExpression>? FrameExpressions = null,
+    string? WindowName = null);
 
 public sealed record FunctionCallExpression(
     string? SchemaName,
@@ -178,7 +186,8 @@ public sealed record FunctionCallExpression(
     bool IsStarArgument,
     SqlExpression? FilterWhere,
     WindowSpecification? OverClause,
-    SqlSourceSpan Span) : SqlExpression(Span)
+    SqlSourceSpan Span,
+    IReadOnlyList<OrderByItem>? OrderBy = null) : SqlExpression(Span)
 {
     public FunctionCallExpression(
         string functionName,
@@ -186,7 +195,7 @@ public sealed record FunctionCallExpression(
         bool isDistinct,
         bool isStarArgument,
         SqlSourceSpan span)
-        : this(null, functionName, arguments, isDistinct, isStarArgument, null, null, span)
+        : this(null, functionName, arguments, isDistinct, isStarArgument, null, null, span, null)
     {
     }
 }
@@ -362,6 +371,11 @@ public sealed record SetOperationClause(
     SelectStatement Select,
     SqlSourceSpan Span);
 
+public sealed record SetOpTrailingClause(
+    IReadOnlyList<OrderByItem>? OrderBy,
+    SqlExpression? Limit,
+    SqlExpression? Offset);
+
 public sealed record SetAssignment(
     string? Qualifier,
     string ColumnName,
@@ -474,7 +488,12 @@ public sealed record SelectStatement(
     SqlExpression? Limit,
     SqlExpression? Offset,
     SetOperationClause? Union,
-    SqlSourceSpan Span) : SqlStatement(Span)
+    SqlSourceSpan Span,
+    IReadOnlyList<WindowSpecification>? WindowDefinitions = null,
+    IReadOnlyList<OrderByItem>? SetOpOrderBy = null,
+    SqlExpression? SetOpLimit = null,
+    SqlExpression? SetOpOffset = null,
+    IReadOnlyList<SetOpTrailingClause>? ExtraSetOpClauses = null) : SqlStatement(Span)
 {
     /// <summary>
     /// Resolves projected columns (output name, alias, and source table/column resolved through FROM/JOIN aliases).
@@ -524,6 +543,16 @@ public sealed record DeleteStatement(
     IReadOnlyList<JoinClause> Joins,
     SqlExpression? Where,
     IReadOnlyList<SelectProjection> ReturningColumns,
+    IReadOnlyList<SelectProjection> OutputColumns,
+    SqlSourceSpan Span,
+    IReadOnlyList<TableSource>? AdditionalUsingSources = null) : SqlStatement(Span);
+
+public sealed record MergeStatement(
+    IReadOnlyList<WithCteClause> WithCtes,
+    NamedTableSource TargetTable,
+    TableSource UsingSource,
+    SqlExpression? OnCondition,
+    IReadOnlyList<SqlExpression> ActionExpressions,
     IReadOnlyList<SelectProjection> OutputColumns,
     SqlSourceSpan Span) : SqlStatement(Span);
 
@@ -614,71 +643,124 @@ internal static class SqlAstAnalyzer
         switch (statement)
         {
             case SelectStatement sel:
-                foreach (var cte in sel.WithCtes)
+            {
+                var branch = sel;
+                while (branch is not null)
                 {
-                    VisitStatementForParameters(cte.Query, results);
-                }
-
-                if (sel.TopCount is not null)
-                {
-                    VisitExpressionForParameters(sel.TopCount, results);
-                }
-
-                foreach (var proj in sel.Projections)
-                {
-                    VisitExpressionForParameters(proj.Expression, results);
-                }
-
-                VisitTableSourceForParameters(sel.FromClause, results);
-                foreach (var src in sel.AdditionalFromSources)
-                {
-                    VisitTableSourceForParameters(src, results);
-                }
-
-                foreach (var join in sel.Joins)
-                {
-                    VisitTableSourceForParameters(join.Target, results);
-                    if (join.OnCondition is not null)
+                    foreach (var cte in branch.WithCtes)
                     {
-                        VisitExpressionForParameters(join.OnCondition, results);
+                        VisitStatementForParameters(cte.Query, results);
                     }
-                }
 
-                if (sel.Where is not null)
-                {
-                    VisitExpressionForParameters(sel.Where, results);
-                }
+                    if (branch.TopCount is not null)
+                    {
+                        VisitExpressionForParameters(branch.TopCount, results);
+                    }
 
-                foreach (var g in sel.GroupBy)
-                {
-                    VisitExpressionForParameters(g, results);
-                }
+                    foreach (var proj in branch.Projections)
+                    {
+                        VisitExpressionForParameters(proj.Expression, results);
+                    }
 
-                if (sel.Having is not null)
-                {
-                    VisitExpressionForParameters(sel.Having, results);
-                }
+                    VisitTableSourceForParameters(branch.FromClause, results);
+                    foreach (var src in branch.AdditionalFromSources)
+                    {
+                        VisitTableSourceForParameters(src, results);
+                    }
 
-                foreach (var ord in sel.OrderBy)
-                {
-                    VisitExpressionForParameters(ord.Expression, results);
-                }
+                    foreach (var join in branch.Joins)
+                    {
+                        VisitTableSourceForParameters(join.Target, results);
+                        if (join.OnCondition is not null)
+                        {
+                            VisitExpressionForParameters(join.OnCondition, results);
+                        }
+                    }
 
-                if (sel.Limit is not null)
-                {
-                    VisitExpressionForParameters(sel.Limit, results);
-                }
+                    if (branch.Where is not null)
+                    {
+                        VisitExpressionForParameters(branch.Where, results);
+                    }
 
-                if (sel.Offset is not null)
-                {
-                    VisitExpressionForParameters(sel.Offset, results);
-                }
+                    foreach (var g in branch.GroupBy)
+                    {
+                        VisitExpressionForParameters(g, results);
+                    }
 
-                if (sel.Union is not null)
-                {
-                    VisitStatementForParameters(sel.Union.Select, results);
+                    if (branch.Having is not null)
+                    {
+                        VisitExpressionForParameters(branch.Having, results);
+                    }
+
+                    if (branch.WindowDefinitions is not null)
+                    {
+                        foreach (var win in branch.WindowDefinitions)
+                        {
+                            VisitWindowSpecificationForParameters(win, results);
+                        }
+                    }
+
+                    foreach (var ord in branch.OrderBy)
+                    {
+                        VisitExpressionForParameters(ord.Expression, results);
+                    }
+
+                    if (branch.Limit is not null)
+                    {
+                        VisitExpressionForParameters(branch.Limit, results);
+                    }
+
+                    if (branch.Offset is not null)
+                    {
+                        VisitExpressionForParameters(branch.Offset, results);
+                    }
+
+                    if (branch.SetOpOrderBy is not null)
+                    {
+                        foreach (var ord in branch.SetOpOrderBy)
+                        {
+                            VisitExpressionForParameters(ord.Expression, results);
+                        }
+                    }
+
+                    if (branch.SetOpLimit is not null)
+                    {
+                        VisitExpressionForParameters(branch.SetOpLimit, results);
+                    }
+
+                    if (branch.SetOpOffset is not null)
+                    {
+                        VisitExpressionForParameters(branch.SetOpOffset, results);
+                    }
+
+                    if (branch.ExtraSetOpClauses is not null)
+                    {
+                        foreach (var extraSetOp in branch.ExtraSetOpClauses)
+                        {
+                            if (extraSetOp.OrderBy is not null)
+                            {
+                                foreach (var ord in extraSetOp.OrderBy)
+                                {
+                                    VisitExpressionForParameters(ord.Expression, results);
+                                }
+                            }
+
+                            if (extraSetOp.Limit is not null)
+                            {
+                                VisitExpressionForParameters(extraSetOp.Limit, results);
+                            }
+
+                            if (extraSetOp.Offset is not null)
+                            {
+                                VisitExpressionForParameters(extraSetOp.Offset, results);
+                            }
+                        }
+                    }
+
+                    branch = branch.Union?.Select;
                 }
                 break;
+            }
 
             case InsertStatement ins:
                 foreach (var cte in ins.WithCtes)
@@ -772,6 +854,13 @@ internal static class SqlAstAnalyzer
                 }
 
                 VisitTableSourceForParameters(del.UsingClause, results);
+                if (del.AdditionalUsingSources is not null)
+                {
+                    foreach (var src in del.AdditionalUsingSources)
+                    {
+                        VisitTableSourceForParameters(src, results);
+                    }
+                }
                 foreach (var join in del.Joins)
                 {
                     VisitTableSourceForParameters(join.Target, results);
@@ -797,12 +886,56 @@ internal static class SqlAstAnalyzer
                 }
                 break;
 
+            case MergeStatement mrg:
+                foreach (var cte in mrg.WithCtes)
+                {
+                    VisitStatementForParameters(cte.Query, results);
+                }
+
+                VisitTableSourceForParameters(mrg.UsingSource, results);
+                if (mrg.OnCondition is not null)
+                {
+                    VisitExpressionForParameters(mrg.OnCondition, results);
+                }
+
+                foreach (var actExpr in mrg.ActionExpressions)
+                {
+                    VisitExpressionForParameters(actExpr, results);
+                }
+
+                foreach (var outCol in mrg.OutputColumns)
+                {
+                    VisitExpressionForParameters(outCol.Expression, results);
+                }
+                break;
+
             case CreateIndexStatement idx:
                 if (idx.WherePredicate is not null)
                 {
                     VisitExpressionForParameters(idx.WherePredicate, results);
                 }
                 break;
+        }
+    }
+
+    private static void VisitWindowSpecificationForParameters(WindowSpecification win, List<ParameterReference> results)
+    {
+        foreach (var p in win.PartitionBy)
+        {
+            VisitExpressionForParameters(p, results);
+        }
+
+        foreach (var o in win.OrderBy)
+        {
+            VisitExpressionForParameters(o.Expression, results);
+        }
+
+        if (win.FrameExpressions is not null)
+        {
+            foreach (var f in win.FrameExpressions)
+            {
+                VisitExpressionForParameters(f, results);
+            }
         }
     }
 
@@ -822,124 +955,146 @@ internal static class SqlAstAnalyzer
         }
     }
 
-    private static void VisitExpressionForParameters(SqlExpression expr, List<ParameterReference> results)
+    private static void VisitExpressionForParameters(SqlExpression root, List<ParameterReference> results)
     {
-        switch (expr)
+        var stack = new Stack<SqlExpression>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
         {
-            case ParameterExpression p:
-                results.Add(new ParameterReference(
-                    p.Name,
-                    p.RawText,
-                    p.Prefix,
-                    p.Span.Line,
-                    p.Span.Column,
-                    p.Span.StartOffset,
-                    p.Span.Length));
-                break;
+            var expr = stack.Pop();
+            switch (expr)
+            {
+                case ParameterExpression p:
+                    results.Add(new ParameterReference(
+                        p.Name,
+                        p.RawText,
+                        p.Prefix,
+                        p.Span.Line,
+                        p.Span.Column,
+                        p.Span.StartOffset,
+                        p.Span.Length));
+                    break;
 
-            case BinaryExpression bin:
-                VisitExpressionForParameters(bin.Left, results);
-                VisitExpressionForParameters(bin.Right, results);
-                break;
+                case BinaryExpression bin:
+                    stack.Push(bin.Right);
+                    stack.Push(bin.Left);
+                    break;
 
-            case UnaryExpression un:
-                VisitExpressionForParameters(un.Operand, results);
-                break;
+                case UnaryExpression un:
+                    stack.Push(un.Operand);
+                    break;
 
-            case FunctionCallExpression fn:
-                foreach (var arg in fn.Arguments)
-                {
-                    VisitExpressionForParameters(arg, results);
-                }
-
-                if (fn.FilterWhere is not null)
-                {
-                    VisitExpressionForParameters(fn.FilterWhere, results);
-                }
-
-                if (fn.OverClause is not null)
-                {
-                    foreach (var p in fn.OverClause.PartitionBy)
+                case FunctionCallExpression fn:
+                    if (fn.OverClause is not null)
                     {
-                        VisitExpressionForParameters(p, results);
+                        if (fn.OverClause.FrameExpressions is not null)
+                        {
+                            for (var i = fn.OverClause.FrameExpressions.Count - 1; i >= 0; i--)
+                            {
+                                stack.Push(fn.OverClause.FrameExpressions[i]);
+                            }
+                        }
+                        for (var i = fn.OverClause.OrderBy.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(fn.OverClause.OrderBy[i].Expression);
+                        }
+                        for (var i = fn.OverClause.PartitionBy.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(fn.OverClause.PartitionBy[i]);
+                        }
                     }
-                    foreach (var o in fn.OverClause.OrderBy)
+
+                    if (fn.OrderBy is not null)
                     {
-                        VisitExpressionForParameters(o.Expression, results);
+                        for (var i = fn.OrderBy.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(fn.OrderBy[i].Expression);
+                        }
                     }
-                }
-                break;
 
-            case CaseWhenExpression cw:
-                if (cw.InputExpression is not null)
-                {
-                    VisitExpressionForParameters(cw.InputExpression, results);
-                }
+                    if (fn.FilterWhere is not null)
+                    {
+                        stack.Push(fn.FilterWhere);
+                    }
 
-                foreach (var branch in cw.Branches)
-                {
-                    VisitExpressionForParameters(branch.Condition, results);
-                    VisitExpressionForParameters(branch.Result, results);
-                }
+                    for (var i = fn.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(fn.Arguments[i]);
+                    }
+                    break;
 
-                if (cw.ElseExpression is not null)
-                {
-                    VisitExpressionForParameters(cw.ElseExpression, results);
-                }
-                break;
+                case CaseWhenExpression cw:
+                    if (cw.ElseExpression is not null)
+                    {
+                        stack.Push(cw.ElseExpression);
+                    }
 
-            case SubqueryExpression sub:
-                VisitStatementForParameters(sub.Query, results);
-                break;
+                    for (var i = cw.Branches.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(cw.Branches[i].Result);
+                        stack.Push(cw.Branches[i].Condition);
+                    }
 
-            case ExistsExpression ex:
-                VisitStatementForParameters(ex.Subquery, results);
-                break;
+                    if (cw.InputExpression is not null)
+                    {
+                        stack.Push(cw.InputExpression);
+                    }
+                    break;
 
-            case InExpression @in:
-                VisitExpressionForParameters(@in.Expression, results);
-                if (@in.Subquery is not null)
-                {
-                    VisitStatementForParameters(@in.Subquery, results);
-                }
-                foreach (var val in @in.Values)
-                {
-                    VisitExpressionForParameters(val, results);
-                }
-                break;
+                case SubqueryExpression sub:
+                    VisitStatementForParameters(sub.Query, results);
+                    break;
 
-            case IsNullExpression isNull:
-                VisitExpressionForParameters(isNull.Expression, results);
-                break;
+                case ExistsExpression ex:
+                    VisitStatementForParameters(ex.Subquery, results);
+                    break;
 
-            case BetweenExpression bet:
-                VisitExpressionForParameters(bet.Expression, results);
-                VisitExpressionForParameters(bet.Lower, results);
-                VisitExpressionForParameters(bet.Upper, results);
-                break;
+                case InExpression @in:
+                    for (var i = @in.Values.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(@in.Values[i]);
+                    }
+                    if (@in.Subquery is not null)
+                    {
+                        VisitStatementForParameters(@in.Subquery, results);
+                    }
+                    stack.Push(@in.Expression);
+                    break;
 
-            case CastExpression cast:
-                VisitExpressionForParameters(cast.Expression, results);
-                break;
+                case IsNullExpression isNull:
+                    stack.Push(isNull.Expression);
+                    break;
 
-            case QuantifiedComparisonExpression qc:
-                VisitExpressionForParameters(qc.Left, results);
-                VisitExpressionForParameters(qc.Right, results);
-                break;
+                case BetweenExpression bet:
+                    stack.Push(bet.Upper);
+                    stack.Push(bet.Lower);
+                    stack.Push(bet.Expression);
+                    break;
 
-            case TupleExpression tup:
-                foreach (var item in tup.Items)
-                {
-                    VisitExpressionForParameters(item, results);
-                }
-                break;
+                case CastExpression cast:
+                    stack.Push(cast.Expression);
+                    break;
 
-            case ArrayLiteralExpression arr:
-                foreach (var el in arr.Elements)
-                {
-                    VisitExpressionForParameters(el, results);
-                }
-                break;
+                case QuantifiedComparisonExpression qc:
+                    stack.Push(qc.Right);
+                    stack.Push(qc.Left);
+                    break;
+
+                case TupleExpression tup:
+                    for (var i = tup.Items.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(tup.Items[i]);
+                    }
+                    break;
+
+                case ArrayLiteralExpression arr:
+                    for (var i = arr.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(arr.Elements[i]);
+                    }
+                    break;
+            }
         }
     }
 
@@ -950,157 +1105,240 @@ internal static class SqlAstAnalyzer
         return map;
     }
 
-    private static void CollectAliasesRecursive(SqlStatement statement, Dictionary<string, string> map)
+    private static void CollectAliasesRecursive(SqlStatement rootStatement, Dictionary<string, string> map)
     {
-        var immediate = BuildScopeAliases(statement, parentAliases: null, externalCtes: null);
-        foreach (var kv in immediate)
-        {
-            if (!kv.Value.IsSubquery)
-            {
-                map.TryAdd(kv.Key, kv.Value.FullTableName);
-            }
-        }
+        var stmtStack = new Stack<SqlStatement>();
+        var exprStack = new Stack<SqlExpression>();
+        stmtStack.Push(rootStatement);
 
-        void VisitTableSource(TableSource? src)
+        void PushTableSource(TableSource? src)
         {
             if (src is SubqueryTableSource sub)
             {
-                CollectAliasesRecursive(sub.Subquery, map);
+                stmtStack.Push(sub.Subquery);
             }
         }
 
-        void VisitExpression(SqlExpression? expr)
+        void DrainExpressions()
         {
-            switch (expr)
+            while (exprStack.Count > 0)
             {
-                case SubqueryExpression sub:
-                    CollectAliasesRecursive(sub.Query, map);
-                    break;
-                case ExistsExpression ex:
-                    CollectAliasesRecursive(ex.Subquery, map);
-                    break;
-                case InExpression @in:
-                    VisitExpression(@in.Expression);
-                    if (@in.Subquery is not null)
-                    {
-                        CollectAliasesRecursive(@in.Subquery, map);
-                    }
-                    foreach (var v in @in.Values)
-                    {
-                        VisitExpression(v);
-                    }
-                    break;
-                case BinaryExpression bin:
-                    VisitExpression(bin.Left);
-                    VisitExpression(bin.Right);
-                    break;
-                case UnaryExpression un:
-                    VisitExpression(un.Operand);
-                    break;
-                case FunctionCallExpression fn:
-                    foreach (var a in fn.Arguments)
-                    {
-                        VisitExpression(a);
-                    }
-                    VisitExpression(fn.FilterWhere);
-                    break;
-                case CaseWhenExpression cw:
-                    VisitExpression(cw.InputExpression);
-                    foreach (var b in cw.Branches)
-                    {
-                        VisitExpression(b.Condition);
-                        VisitExpression(b.Result);
-                    }
-                    VisitExpression(cw.ElseExpression);
-                    break;
-                case CastExpression cast:
-                    VisitExpression(cast.Expression);
-                    break;
-                case BetweenExpression bet:
-                    VisitExpression(bet.Expression);
-                    VisitExpression(bet.Lower);
-                    VisitExpression(bet.Upper);
-                    break;
-                case IsNullExpression isNull:
-                    VisitExpression(isNull.Expression);
-                    break;
-                case QuantifiedComparisonExpression qc:
-                    VisitExpression(qc.Left);
-                    VisitExpression(qc.Right);
-                    break;
+                var expr = exprStack.Pop();
+                switch (expr)
+                {
+                    case SubqueryExpression sub:
+                        stmtStack.Push(sub.Query);
+                        break;
+                    case ExistsExpression ex:
+                        stmtStack.Push(ex.Subquery);
+                        break;
+                    case InExpression @in:
+                        for (var i = @in.Values.Count - 1; i >= 0; i--)
+                        {
+                            exprStack.Push(@in.Values[i]);
+                        }
+                        if (@in.Subquery is not null)
+                        {
+                            stmtStack.Push(@in.Subquery);
+                        }
+                        exprStack.Push(@in.Expression);
+                        break;
+                    case BinaryExpression bin:
+                        exprStack.Push(bin.Right);
+                        exprStack.Push(bin.Left);
+                        break;
+                    case UnaryExpression un:
+                        exprStack.Push(un.Operand);
+                        break;
+                    case FunctionCallExpression fn:
+                        if (fn.OrderBy is not null)
+                        {
+                            for (var i = fn.OrderBy.Count - 1; i >= 0; i--)
+                            {
+                                exprStack.Push(fn.OrderBy[i].Expression);
+                            }
+                        }
+                        if (fn.FilterWhere is not null)
+                        {
+                            exprStack.Push(fn.FilterWhere);
+                        }
+                        for (var i = fn.Arguments.Count - 1; i >= 0; i--)
+                        {
+                            exprStack.Push(fn.Arguments[i]);
+                        }
+                        break;
+                    case CaseWhenExpression cw:
+                        if (cw.ElseExpression is not null)
+                        {
+                            exprStack.Push(cw.ElseExpression);
+                        }
+                        for (var i = cw.Branches.Count - 1; i >= 0; i--)
+                        {
+                            exprStack.Push(cw.Branches[i].Result);
+                            exprStack.Push(cw.Branches[i].Condition);
+                        }
+                        if (cw.InputExpression is not null)
+                        {
+                            exprStack.Push(cw.InputExpression);
+                        }
+                        break;
+                    case CastExpression cast:
+                        exprStack.Push(cast.Expression);
+                        break;
+                    case BetweenExpression bet:
+                        exprStack.Push(bet.Upper);
+                        exprStack.Push(bet.Lower);
+                        exprStack.Push(bet.Expression);
+                        break;
+                    case IsNullExpression isNull:
+                        exprStack.Push(isNull.Expression);
+                        break;
+                    case QuantifiedComparisonExpression qc:
+                        exprStack.Push(qc.Right);
+                        exprStack.Push(qc.Left);
+                        break;
+                    case TupleExpression tup:
+                        for (var i = tup.Items.Count - 1; i >= 0; i--)
+                        {
+                            exprStack.Push(tup.Items[i]);
+                        }
+                        break;
+                    case ArrayLiteralExpression arr:
+                        for (var i = arr.Elements.Count - 1; i >= 0; i--)
+                        {
+                            exprStack.Push(arr.Elements[i]);
+                        }
+                        break;
+                }
             }
         }
 
-        switch (statement)
+        while (stmtStack.Count > 0)
         {
-            case SelectStatement sel:
-                foreach (var cte in sel.WithCtes)
+            var statement = stmtStack.Pop();
+            var immediate = BuildScopeAliases(statement, parentAliases: null, externalCtes: null);
+            foreach (var kv in immediate)
+            {
+                if (!kv.Value.IsSubquery)
                 {
-                    CollectAliasesRecursive(cte.Query, map);
+                    map.TryAdd(kv.Key, kv.Value.FullTableName);
                 }
-                VisitTableSource(sel.FromClause);
-                foreach (var s in sel.AdditionalFromSources)
-                {
-                    VisitTableSource(s);
-                }
-                foreach (var j in sel.Joins)
-                {
-                    VisitTableSource(j.Target);
-                    VisitExpression(j.OnCondition);
-                }
-                foreach (var p in sel.Projections)
-                {
-                    VisitExpression(p.Expression);
-                }
-                VisitExpression(sel.Where);
-                if (sel.Union is not null)
-                {
-                    CollectAliasesRecursive(sel.Union.Select, map);
-                }
-                break;
+            }
 
-            case InsertStatement ins:
-                foreach (var cte in ins.WithCtes)
-                {
-                    CollectAliasesRecursive(cte.Query, map);
-                }
-                if (ins.SelectSource is not null)
-                {
-                    CollectAliasesRecursive(ins.SelectSource, map);
-                }
-                break;
+            switch (statement)
+            {
+                case SelectStatement sel:
+                    foreach (var cte in sel.WithCtes)
+                    {
+                        stmtStack.Push(cte.Query);
+                    }
+                    PushTableSource(sel.FromClause);
+                    foreach (var s in sel.AdditionalFromSources)
+                    {
+                        PushTableSource(s);
+                    }
+                    foreach (var j in sel.Joins)
+                    {
+                        PushTableSource(j.Target);
+                        if (j.OnCondition is not null)
+                        {
+                            exprStack.Push(j.OnCondition);
+                        }
+                    }
+                    foreach (var p in sel.Projections)
+                    {
+                        exprStack.Push(p.Expression);
+                    }
+                    if (sel.Where is not null)
+                    {
+                        exprStack.Push(sel.Where);
+                    }
+                    if (sel.Union is not null)
+                    {
+                        stmtStack.Push(sel.Union.Select);
+                    }
+                    break;
 
-            case UpdateStatement upd:
-                foreach (var cte in upd.WithCtes)
-                {
-                    CollectAliasesRecursive(cte.Query, map);
-                }
-                VisitTableSource(upd.FromClause);
-                foreach (var s in upd.AdditionalFromSources)
-                {
-                    VisitTableSource(s);
-                }
-                foreach (var j in upd.Joins)
-                {
-                    VisitTableSource(j.Target);
-                    VisitExpression(j.OnCondition);
-                }
-                VisitExpression(upd.Where);
-                break;
+                case InsertStatement ins:
+                    foreach (var cte in ins.WithCtes)
+                    {
+                        stmtStack.Push(cte.Query);
+                    }
+                    if (ins.SelectSource is not null)
+                    {
+                        stmtStack.Push(ins.SelectSource);
+                    }
+                    break;
 
-            case DeleteStatement del:
-                foreach (var cte in del.WithCtes)
-                {
-                    CollectAliasesRecursive(cte.Query, map);
-                }
-                VisitTableSource(del.UsingClause);
-                foreach (var j in del.Joins)
-                {
-                    VisitTableSource(j.Target);
-                    VisitExpression(j.OnCondition);
-                }
-                VisitExpression(del.Where);
-                break;
+                case UpdateStatement upd:
+                    foreach (var cte in upd.WithCtes)
+                    {
+                        stmtStack.Push(cte.Query);
+                    }
+                    PushTableSource(upd.FromClause);
+                    foreach (var s in upd.AdditionalFromSources)
+                    {
+                        PushTableSource(s);
+                    }
+                    foreach (var j in upd.Joins)
+                    {
+                        PushTableSource(j.Target);
+                        if (j.OnCondition is not null)
+                        {
+                            exprStack.Push(j.OnCondition);
+                        }
+                    }
+                    if (upd.Where is not null)
+                    {
+                        exprStack.Push(upd.Where);
+                    }
+                    break;
+
+                case DeleteStatement del:
+                    foreach (var cte in del.WithCtes)
+                    {
+                        stmtStack.Push(cte.Query);
+                    }
+                    PushTableSource(del.UsingClause);
+                    if (del.AdditionalUsingSources is not null)
+                    {
+                        foreach (var s in del.AdditionalUsingSources)
+                        {
+                            PushTableSource(s);
+                        }
+                    }
+                    foreach (var j in del.Joins)
+                    {
+                        PushTableSource(j.Target);
+                        if (j.OnCondition is not null)
+                        {
+                            exprStack.Push(j.OnCondition);
+                        }
+                    }
+                    if (del.Where is not null)
+                    {
+                        exprStack.Push(del.Where);
+                    }
+                    break;
+
+                case MergeStatement mrg:
+                    foreach (var cte in mrg.WithCtes)
+                    {
+                        stmtStack.Push(cte.Query);
+                    }
+                    PushTableSource(mrg.UsingSource);
+                    if (mrg.OnCondition is not null)
+                    {
+                        exprStack.Push(mrg.OnCondition);
+                    }
+                    foreach (var actExpr in mrg.ActionExpressions)
+                    {
+                        exprStack.Push(actExpr);
+                    }
+                    break;
+            }
+
+            DrainExpressions();
         }
     }
 
@@ -1134,12 +1372,17 @@ internal static class SqlAstAnalyzer
                 case NamedTableSource named:
                 {
                     var isCte = ctes.Contains(named.TableName) && string.IsNullOrEmpty(named.SchemaName);
-                    var key = !string.IsNullOrWhiteSpace(named.Alias) ? named.Alias! : named.TableName;
+                    var hasExplicitAlias = !string.IsNullOrWhiteSpace(named.Alias);
+                    var key = hasExplicitAlias
+                        ? named.Alias!
+                        : (!string.IsNullOrWhiteSpace(named.SchemaName)
+                            ? $"{named.SchemaName}.{named.TableName}"
+                            : named.TableName);
                     map[key] = new TableAliasTarget(
                         key,
                         named.SchemaName,
                         named.TableName,
-                        !string.IsNullOrWhiteSpace(named.Alias),
+                        hasExplicitAlias,
                         isCte,
                         IsSubquery: false,
                         named.Span);
@@ -1207,10 +1450,23 @@ internal static class SqlAstAnalyzer
                 RegisterCtes(del.WithCtes);
                 AddSource(del.TargetTable);
                 AddSource(del.UsingClause);
+                if (del.AdditionalUsingSources is not null)
+                {
+                    foreach (var extra in del.AdditionalUsingSources)
+                    {
+                        AddSource(extra);
+                    }
+                }
                 foreach (var join in del.Joins)
                 {
                     AddSource(join.Target);
                 }
+                break;
+
+            case MergeStatement mrg:
+                RegisterCtes(mrg.WithCtes);
+                AddSource(mrg.TargetTable);
+                AddSource(mrg.UsingSource);
                 break;
 
             case InsertStatement ins:
@@ -1443,64 +1699,83 @@ internal static class SqlAstAnalyzer
         switch (statement)
         {
             case SelectStatement sel:
-                if (includeNested)
+            {
+                var branch = sel;
+                while (branch is not null)
                 {
-                    foreach (var cte in sel.WithCtes)
+                    var branchCtes = ReferenceEquals(branch, sel)
+                        ? localCtes
+                        : new HashSet<string>(localCtes, StringComparer.OrdinalIgnoreCase);
+                    foreach (var cte in branch.WithCtes)
                     {
-                        VisitStatementPredicates(cte.Query, parentAliases: null, localCtes, catalog, includeNested, results);
+                        branchCtes.Add(cte.Name);
                     }
+                    var branchScope = ReferenceEquals(branch, sel)
+                        ? scopeAliases
+                        : BuildScopeAliases(branch, parentAliases, branchCtes);
 
-                    foreach (var proj in sel.Projections)
-                    {
-                        VisitNestedQueriesInExpression(proj.Expression, scopeAliases, localCtes, catalog, results);
-                    }
-
-                    VisitTableSourceSubqueries(sel.FromClause, scopeAliases, localCtes, catalog, results);
-                    foreach (var src in sel.AdditionalFromSources)
-                    {
-                        VisitTableSourceSubqueries(src, scopeAliases, localCtes, catalog, results);
-                    }
-                }
-
-                foreach (var join in sel.Joins)
-                {
                     if (includeNested)
                     {
-                        VisitTableSourceSubqueries(join.Target, scopeAliases, localCtes, catalog, results);
+                        foreach (var cte in branch.WithCtes)
+                        {
+                            VisitStatementPredicates(cte.Query, parentAliases: null, branchCtes, catalog, includeNested, results);
+                        }
+
+                        foreach (var proj in branch.Projections)
+                        {
+                            VisitNestedQueriesInExpression(proj.Expression, branchScope, branchCtes, catalog, results);
+                        }
+
+                        VisitTableSourceSubqueries(branch.FromClause, branchScope, branchCtes, catalog, results);
+                        foreach (var src in branch.AdditionalFromSources)
+                        {
+                            VisitTableSourceSubqueries(src, branchScope, branchCtes, catalog, results);
+                        }
                     }
 
-                    if (join.OnCondition is not null)
+                    foreach (var join in branch.Joins)
+                    {
+                        if (includeNested)
+                        {
+                            VisitTableSourceSubqueries(join.Target, branchScope, branchCtes, catalog, results);
+                        }
+
+                        if (join.OnCondition is not null)
+                        {
+                            ExtractPredicateColumns(
+                                join.OnCondition,
+                                PredicateClauseOrigin.JoinOn,
+                                branchScope,
+                                parentAliases,
+                                catalog,
+                                branchCtes,
+                                includeNested,
+                                results);
+                        }
+                    }
+
+                    if (branch.Where is not null)
                     {
                         ExtractPredicateColumns(
-                            join.OnCondition,
-                            PredicateClauseOrigin.JoinOn,
-                            scopeAliases,
+                            branch.Where,
+                            PredicateClauseOrigin.Where,
+                            branchScope,
                             parentAliases,
                             catalog,
-                            localCtes,
+                            branchCtes,
                             includeNested,
                             results);
                     }
-                }
 
-                if (sel.Where is not null)
-                {
-                    ExtractPredicateColumns(
-                        sel.Where,
-                        PredicateClauseOrigin.Where,
-                        scopeAliases,
-                        parentAliases,
-                        catalog,
-                        localCtes,
-                        includeNested,
-                        results);
-                }
+                    if (!includeNested)
+                    {
+                        break;
+                    }
 
-                if (includeNested && sel.Union is not null)
-                {
-                    VisitStatementPredicates(sel.Union.Select, parentAliases, localCtes, catalog, includeNested, results);
+                    branch = branch.Union?.Select;
                 }
                 break;
+            }
 
             case UpdateStatement upd:
                 if (includeNested)
@@ -1561,6 +1836,13 @@ internal static class SqlAstAnalyzer
                     }
 
                     VisitTableSourceSubqueries(del.UsingClause, scopeAliases, localCtes, catalog, results);
+                    if (del.AdditionalUsingSources is not null)
+                    {
+                        foreach (var src in del.AdditionalUsingSources)
+                        {
+                            VisitTableSourceSubqueries(src, scopeAliases, localCtes, catalog, results);
+                        }
+                    }
                 }
 
                 foreach (var join in del.Joins)
@@ -1598,6 +1880,36 @@ internal static class SqlAstAnalyzer
                 }
                 break;
 
+            case MergeStatement mrg:
+                if (includeNested)
+                {
+                    foreach (var cte in mrg.WithCtes)
+                    {
+                        VisitStatementPredicates(cte.Query, parentAliases: null, localCtes, catalog, includeNested, results);
+                    }
+                    VisitTableSourceSubqueries(mrg.UsingSource, scopeAliases, localCtes, catalog, results);
+                }
+                if (mrg.OnCondition is not null)
+                {
+                    ExtractPredicateColumns(
+                        mrg.OnCondition,
+                        PredicateClauseOrigin.JoinOn,
+                        scopeAliases,
+                        parentAliases,
+                        catalog,
+                        localCtes,
+                        includeNested,
+                        results);
+                }
+                if (includeNested)
+                {
+                    foreach (var actExpr in mrg.ActionExpressions)
+                    {
+                        VisitNestedQueriesInExpression(actExpr, scopeAliases, localCtes, catalog, results);
+                    }
+                }
+                break;
+
             case InsertStatement ins when includeNested:
                 foreach (var cte in ins.WithCtes)
                 {
@@ -1626,63 +1938,105 @@ internal static class SqlAstAnalyzer
     }
 
     private static void VisitNestedQueriesInExpression(
-        SqlExpression expr,
+        SqlExpression root,
         IReadOnlyDictionary<string, TableAliasTarget> scopeAliases,
         HashSet<string> knownCtes,
         SqlSchemaCatalog? catalog,
         List<PredicateColumnReference> results)
     {
-        switch (expr)
+        var stack = new Stack<SqlExpression>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
         {
-            case SubqueryExpression sub:
-                VisitStatementPredicates(sub.Query, scopeAliases, knownCtes, catalog, includeNested: true, results);
-                break;
-            case ExistsExpression ex:
-                VisitStatementPredicates(ex.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
-                break;
-            case InExpression @in:
-                VisitNestedQueriesInExpression(@in.Expression, scopeAliases, knownCtes, catalog, results);
-                if (@in.Subquery is not null)
-                {
-                    VisitStatementPredicates(@in.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
-                }
-                break;
-            case BinaryExpression bin:
-                VisitNestedQueriesInExpression(bin.Left, scopeAliases, knownCtes, catalog, results);
-                VisitNestedQueriesInExpression(bin.Right, scopeAliases, knownCtes, catalog, results);
-                break;
-            case UnaryExpression un:
-                VisitNestedQueriesInExpression(un.Operand, scopeAliases, knownCtes, catalog, results);
-                break;
-            case FunctionCallExpression fn:
-                foreach (var arg in fn.Arguments)
-                {
-                    VisitNestedQueriesInExpression(arg, scopeAliases, knownCtes, catalog, results);
-                }
-                break;
-            case CaseWhenExpression cw:
-                if (cw.InputExpression is not null)
-                {
-                    VisitNestedQueriesInExpression(cw.InputExpression, scopeAliases, knownCtes, catalog, results);
-                }
-                foreach (var b in cw.Branches)
-                {
-                    VisitNestedQueriesInExpression(b.Condition, scopeAliases, knownCtes, catalog, results);
-                    VisitNestedQueriesInExpression(b.Result, scopeAliases, knownCtes, catalog, results);
-                }
-                if (cw.ElseExpression is not null)
-                {
-                    VisitNestedQueriesInExpression(cw.ElseExpression, scopeAliases, knownCtes, catalog, results);
-                }
-                break;
-            case CastExpression cast:
-                VisitNestedQueriesInExpression(cast.Expression, scopeAliases, knownCtes, catalog, results);
-                break;
+            var expr = stack.Pop();
+            switch (expr)
+            {
+                case SubqueryExpression sub:
+                    VisitStatementPredicates(sub.Query, scopeAliases, knownCtes, catalog, includeNested: true, results);
+                    break;
+                case ExistsExpression ex:
+                    VisitStatementPredicates(ex.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
+                    break;
+                case InExpression @in:
+                    if (@in.Subquery is not null)
+                    {
+                        VisitStatementPredicates(@in.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
+                    }
+                    stack.Push(@in.Expression);
+                    break;
+                case BinaryExpression bin:
+                    stack.Push(bin.Right);
+                    stack.Push(bin.Left);
+                    break;
+                case UnaryExpression un:
+                    stack.Push(un.Operand);
+                    break;
+                case FunctionCallExpression fn:
+                    if (fn.OrderBy is not null)
+                    {
+                        for (var i = fn.OrderBy.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(fn.OrderBy[i].Expression);
+                        }
+                    }
+                    if (fn.FilterWhere is not null)
+                    {
+                        stack.Push(fn.FilterWhere);
+                    }
+                    for (var i = fn.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(fn.Arguments[i]);
+                    }
+                    break;
+                case CaseWhenExpression cw:
+                    if (cw.ElseExpression is not null)
+                    {
+                        stack.Push(cw.ElseExpression);
+                    }
+                    for (var i = cw.Branches.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(cw.Branches[i].Result);
+                        stack.Push(cw.Branches[i].Condition);
+                    }
+                    if (cw.InputExpression is not null)
+                    {
+                        stack.Push(cw.InputExpression);
+                    }
+                    break;
+                case CastExpression cast:
+                    stack.Push(cast.Expression);
+                    break;
+                case IsNullExpression isNull:
+                    stack.Push(isNull.Expression);
+                    break;
+                case BetweenExpression bet:
+                    stack.Push(bet.Upper);
+                    stack.Push(bet.Lower);
+                    stack.Push(bet.Expression);
+                    break;
+                case QuantifiedComparisonExpression qc:
+                    stack.Push(qc.Right);
+                    stack.Push(qc.Left);
+                    break;
+                case TupleExpression tup:
+                    for (var i = tup.Items.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(tup.Items[i]);
+                    }
+                    break;
+                case ArrayLiteralExpression arr:
+                    for (var i = arr.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(arr.Elements[i]);
+                    }
+                    break;
+            }
         }
     }
 
     private static void ExtractPredicateColumns(
-        SqlExpression expr,
+        SqlExpression root,
         PredicateClauseOrigin origin,
         IReadOnlyDictionary<string, TableAliasTarget> scopeAliases,
         IReadOnlyDictionary<string, TableAliasTarget>? parentAliases,
@@ -1691,107 +2045,125 @@ internal static class SqlAstAnalyzer
         bool includeNested,
         List<PredicateColumnReference> results)
     {
-        switch (expr)
+        var stack = new Stack<SqlExpression>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
         {
-            case ColumnRefExpression colRef:
+            var expr = stack.Pop();
+            switch (expr)
             {
-                var target = ResolveColumnTarget(colRef, scopeAliases, parentAliases, catalog);
-                results.Add(new PredicateColumnReference(
-                    target?.TableName,
-                    target?.SchemaName ?? colRef.SchemaName,
-                    colRef.ColumnName,
-                    colRef.TableQualifier ?? target?.Alias,
-                    origin,
-                    IsResolved: target is not null,
-                    IsCteColumn: target?.IsCte ?? false,
-                    colRef.Span));
-                break;
+                case ColumnRefExpression colRef:
+                {
+                    var target = ResolveColumnTarget(colRef, scopeAliases, parentAliases, catalog);
+                    results.Add(new PredicateColumnReference(
+                        target?.TableName,
+                        target?.SchemaName ?? colRef.SchemaName,
+                        colRef.ColumnName,
+                        colRef.TableQualifier ?? target?.Alias,
+                        origin,
+                        IsResolved: target is not null,
+                        IsCteColumn: target?.IsCte ?? false,
+                        colRef.Span));
+                    break;
+                }
+
+                case BinaryExpression bin:
+                    stack.Push(bin.Right);
+                    stack.Push(bin.Left);
+                    break;
+
+                case UnaryExpression un:
+                    stack.Push(un.Operand);
+                    break;
+
+                case FunctionCallExpression fn:
+                    if (fn.OrderBy is not null)
+                    {
+                        for (var i = fn.OrderBy.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(fn.OrderBy[i].Expression);
+                        }
+                    }
+                    if (fn.FilterWhere is not null)
+                    {
+                        stack.Push(fn.FilterWhere);
+                    }
+                    for (var i = fn.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(fn.Arguments[i]);
+                    }
+                    break;
+
+                case CaseWhenExpression cw:
+                    if (cw.ElseExpression is not null)
+                    {
+                        stack.Push(cw.ElseExpression);
+                    }
+                    for (var i = cw.Branches.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(cw.Branches[i].Result);
+                        stack.Push(cw.Branches[i].Condition);
+                    }
+                    if (cw.InputExpression is not null)
+                    {
+                        stack.Push(cw.InputExpression);
+                    }
+                    break;
+
+                case InExpression @in:
+                    for (var i = @in.Values.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(@in.Values[i]);
+                    }
+                    if (includeNested && @in.Subquery is not null)
+                    {
+                        VisitStatementPredicates(@in.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
+                    }
+                    stack.Push(@in.Expression);
+                    break;
+
+                case IsNullExpression isNull:
+                    stack.Push(isNull.Expression);
+                    break;
+
+                case BetweenExpression bet:
+                    stack.Push(bet.Upper);
+                    stack.Push(bet.Lower);
+                    stack.Push(bet.Expression);
+                    break;
+
+                case CastExpression cast:
+                    stack.Push(cast.Expression);
+                    break;
+
+                case QuantifiedComparisonExpression qc:
+                    stack.Push(qc.Right);
+                    stack.Push(qc.Left);
+                    break;
+
+                case SubqueryExpression sub when includeNested:
+                    VisitStatementPredicates(sub.Query, scopeAliases, knownCtes, catalog, includeNested: true, results);
+                    break;
+
+                case ExistsExpression ex when includeNested:
+                    VisitStatementPredicates(ex.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
+                    break;
+
+                case TupleExpression tup:
+                    for (var i = tup.Items.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(tup.Items[i]);
+                    }
+                    break;
+
+                case ArrayLiteralExpression arr:
+                    for (var i = arr.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(arr.Elements[i]);
+                    }
+                    break;
             }
-
-            case BinaryExpression bin:
-                ExtractPredicateColumns(bin.Left, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                ExtractPredicateColumns(bin.Right, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                break;
-
-            case UnaryExpression un:
-                ExtractPredicateColumns(un.Operand, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                break;
-
-            case FunctionCallExpression fn:
-                foreach (var arg in fn.Arguments)
-                {
-                    ExtractPredicateColumns(arg, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                break;
-
-            case CaseWhenExpression cw:
-                if (cw.InputExpression is not null)
-                {
-                    ExtractPredicateColumns(cw.InputExpression, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                foreach (var b in cw.Branches)
-                {
-                    ExtractPredicateColumns(b.Condition, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                    ExtractPredicateColumns(b.Result, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                if (cw.ElseExpression is not null)
-                {
-                    ExtractPredicateColumns(cw.ElseExpression, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                break;
-
-            case InExpression @in:
-                ExtractPredicateColumns(@in.Expression, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                if (includeNested && @in.Subquery is not null)
-                {
-                    VisitStatementPredicates(@in.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
-                }
-                foreach (var val in @in.Values)
-                {
-                    ExtractPredicateColumns(val, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                break;
-
-            case IsNullExpression isNull:
-                ExtractPredicateColumns(isNull.Expression, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                break;
-
-            case BetweenExpression bet:
-                ExtractPredicateColumns(bet.Expression, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                ExtractPredicateColumns(bet.Lower, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                ExtractPredicateColumns(bet.Upper, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                break;
-
-            case CastExpression cast:
-                ExtractPredicateColumns(cast.Expression, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                break;
-
-            case QuantifiedComparisonExpression qc:
-                ExtractPredicateColumns(qc.Left, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                ExtractPredicateColumns(qc.Right, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                break;
-
-            case SubqueryExpression sub when includeNested:
-                VisitStatementPredicates(sub.Query, scopeAliases, knownCtes, catalog, includeNested: true, results);
-                break;
-
-            case ExistsExpression ex when includeNested:
-                VisitStatementPredicates(ex.Subquery, scopeAliases, knownCtes, catalog, includeNested: true, results);
-                break;
-
-            case TupleExpression tup:
-                foreach (var item in tup.Items)
-                {
-                    ExtractPredicateColumns(item, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                break;
-
-            case ArrayLiteralExpression arr:
-                foreach (var el in arr.Elements)
-                {
-                    ExtractPredicateColumns(el, origin, scopeAliases, parentAliases, catalog, knownCtes, includeNested, results);
-                }
-                break;
         }
     }
 
@@ -1801,6 +2173,15 @@ internal static class SqlAstAnalyzer
         IReadOnlyDictionary<string, TableAliasTarget>? parentAliases,
         SqlSchemaCatalog? catalog)
     {
+        if (!string.IsNullOrEmpty(colRef.SchemaName) && !string.IsNullOrEmpty(colRef.TableQualifier))
+        {
+            var qualifiedKey = $"{colRef.SchemaName}.{colRef.TableQualifier}";
+            if (TryResolveQualifier(qualifiedKey, scopeAliases, parentAliases, out var schemaTarget))
+            {
+                return schemaTarget;
+            }
+        }
+
         if (!string.IsNullOrEmpty(colRef.TableQualifier))
         {
             if (TryResolveQualifier(colRef.TableQualifier, scopeAliases, parentAliases, out var direct))
@@ -1808,11 +2189,14 @@ internal static class SqlAstAnalyzer
                 return direct;
             }
 
-            var byTable = scopeAliases.Values.FirstOrDefault(v =>
-                string.Equals(v.TableName, colRef.TableQualifier, StringComparison.OrdinalIgnoreCase));
-            if (byTable is not null)
+            var byTable = scopeAliases.Values
+                .Where(v =>
+                    string.Equals(v.TableName, colRef.TableQualifier, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(colRef.SchemaName) || string.Equals(v.SchemaName, colRef.SchemaName, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (byTable.Count == 1)
             {
-                return byTable;
+                return byTable[0];
             }
 
             return null;
@@ -1855,6 +2239,64 @@ internal static class SqlAstAnalyzer
         {
             target = parent;
             return true;
+        }
+
+        var dotIdx = qualifier.LastIndexOf('.');
+        if (dotIdx > 0 && dotIdx < qualifier.Length - 1)
+        {
+            var qSchema = qualifier[..dotIdx];
+            var qTable = qualifier[(dotIdx + 1)..];
+
+            var matched = scopeAliases.Values.FirstOrDefault(v =>
+                !v.HasExplicitAlias &&
+                string.Equals(v.SchemaName, qSchema, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(v.TableName, qTable, StringComparison.OrdinalIgnoreCase));
+            if (matched is not null)
+            {
+                target = matched;
+                return true;
+            }
+
+            if (parentAliases is not null)
+            {
+                matched = parentAliases.Values.FirstOrDefault(v =>
+                    !v.HasExplicitAlias &&
+                    string.Equals(v.SchemaName, qSchema, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(v.TableName, qTable, StringComparison.OrdinalIgnoreCase));
+                if (matched is not null)
+                {
+                    target = matched;
+                    return true;
+                }
+            }
+        }
+        else if (dotIdx < 0)
+        {
+            var localMatches = scopeAliases.Values
+                .Where(v => !v.HasExplicitAlias && string.Equals(v.TableName, qualifier, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (localMatches.Count == 1)
+            {
+                target = localMatches[0];
+                return true;
+            }
+            if (localMatches.Count > 1)
+            {
+                target = default!;
+                return false;
+            }
+
+            if (parentAliases is not null)
+            {
+                var parentMatches = parentAliases.Values
+                    .Where(v => !v.HasExplicitAlias && string.Equals(v.TableName, qualifier, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (parentMatches.Count == 1)
+                {
+                    target = parentMatches[0];
+                    return true;
+                }
+            }
         }
 
         target = null!;
@@ -1909,35 +2351,38 @@ internal static class SqlAstAnalyzer
         switch (statement)
         {
             case SelectStatement sel:
-                foreach (var cte in sel.WithCtes)
+            {
+                var branch = sel;
+                while (branch is not null)
                 {
-                    localCtes.Add(cte.Name);
-                    VisitStatementTables(cte.Query, localCtes, includeCtes, tables, seen);
-                }
+                    foreach (var cte in branch.WithCtes)
+                    {
+                        localCtes.Add(cte.Name);
+                        VisitStatementTables(cte.Query, localCtes, includeCtes, tables, seen);
+                    }
 
-                VisitSource(sel.FromClause);
-                foreach (var extra in sel.AdditionalFromSources)
-                {
-                    VisitSource(extra);
-                }
-                foreach (var join in sel.Joins)
-                {
-                    VisitSource(join.Target);
-                }
+                    VisitSource(branch.FromClause);
+                    foreach (var extra in branch.AdditionalFromSources)
+                    {
+                        VisitSource(extra);
+                    }
+                    foreach (var join in branch.Joins)
+                    {
+                        VisitSource(join.Target);
+                    }
 
-                foreach (var proj in sel.Projections)
-                {
-                    VisitExpressionTables(proj.Expression, localCtes, includeCtes, tables, seen);
-                }
-                if (sel.Where is not null)
-                {
-                    VisitExpressionTables(sel.Where, localCtes, includeCtes, tables, seen);
-                }
-                if (sel.Union is not null)
-                {
-                    VisitStatementTables(sel.Union.Select, localCtes, includeCtes, tables, seen);
+                    foreach (var proj in branch.Projections)
+                    {
+                        VisitExpressionTables(proj.Expression, localCtes, includeCtes, tables, seen);
+                    }
+                    if (branch.Where is not null)
+                    {
+                        VisitExpressionTables(branch.Where, localCtes, includeCtes, tables, seen);
+                    }
+                    branch = branch.Union?.Select;
                 }
                 break;
+            }
 
             case InsertStatement ins:
                 foreach (var cte in ins.WithCtes)
@@ -1995,6 +2440,13 @@ internal static class SqlAstAnalyzer
                 }
                 AddTableName(del.TargetTable.SchemaName, del.TargetTable.TableName);
                 VisitSource(del.UsingClause);
+                if (del.AdditionalUsingSources is not null)
+                {
+                    foreach (var extra in del.AdditionalUsingSources)
+                    {
+                        VisitSource(extra);
+                    }
+                }
                 foreach (var join in del.Joins)
                 {
                     VisitSource(join.Target);
@@ -2002,6 +2454,24 @@ internal static class SqlAstAnalyzer
                 if (del.Where is not null)
                 {
                     VisitExpressionTables(del.Where, localCtes, includeCtes, tables, seen);
+                }
+                break;
+
+            case MergeStatement mrg:
+                foreach (var cte in mrg.WithCtes)
+                {
+                    localCtes.Add(cte.Name);
+                    VisitStatementTables(cte.Query, localCtes, includeCtes, tables, seen);
+                }
+                AddTableName(mrg.TargetTable.SchemaName, mrg.TargetTable.TableName);
+                VisitSource(mrg.UsingSource);
+                if (mrg.OnCondition is not null)
+                {
+                    VisitExpressionTables(mrg.OnCondition, localCtes, includeCtes, tables, seen);
+                }
+                foreach (var actExpr in mrg.ActionExpressions)
+                {
+                    VisitExpressionTables(actExpr, localCtes, includeCtes, tables, seen);
                 }
                 break;
 
@@ -2016,114 +2486,273 @@ internal static class SqlAstAnalyzer
     }
 
     private static void VisitExpressionTables(
-        SqlExpression expr,
+        SqlExpression root,
         HashSet<string> knownCtes,
         bool includeCtes,
         List<string> tables,
         HashSet<string> seen)
     {
-        switch (expr)
+        var stack = new Stack<SqlExpression>();
+        stack.Push(root);
+
+        while (stack.Count > 0)
         {
-            case SubqueryExpression sub:
-                VisitStatementTables(sub.Query, knownCtes, includeCtes, tables, seen);
-                break;
-            case ExistsExpression ex:
-                VisitStatementTables(ex.Subquery, knownCtes, includeCtes, tables, seen);
-                break;
-            case InExpression @in:
-                VisitExpressionTables(@in.Expression, knownCtes, includeCtes, tables, seen);
-                if (@in.Subquery is not null)
-                {
-                    VisitStatementTables(@in.Subquery, knownCtes, includeCtes, tables, seen);
-                }
-                break;
-            case BinaryExpression bin:
-                VisitExpressionTables(bin.Left, knownCtes, includeCtes, tables, seen);
-                VisitExpressionTables(bin.Right, knownCtes, includeCtes, tables, seen);
-                break;
-            case UnaryExpression un:
-                VisitExpressionTables(un.Operand, knownCtes, includeCtes, tables, seen);
-                break;
-            case FunctionCallExpression fn:
-                foreach (var arg in fn.Arguments)
-                {
-                    VisitExpressionTables(arg, knownCtes, includeCtes, tables, seen);
-                }
-                break;
-            case CaseWhenExpression cw:
-                if (cw.InputExpression is not null)
-                {
-                    VisitExpressionTables(cw.InputExpression, knownCtes, includeCtes, tables, seen);
-                }
-                foreach (var b in cw.Branches)
-                {
-                    VisitExpressionTables(b.Condition, knownCtes, includeCtes, tables, seen);
-                    VisitExpressionTables(b.Result, knownCtes, includeCtes, tables, seen);
-                }
-                if (cw.ElseExpression is not null)
-                {
-                    VisitExpressionTables(cw.ElseExpression, knownCtes, includeCtes, tables, seen);
-                }
-                break;
+            var expr = stack.Pop();
+            switch (expr)
+            {
+                case SubqueryExpression sub:
+                    VisitStatementTables(sub.Query, knownCtes, includeCtes, tables, seen);
+                    break;
+                case ExistsExpression ex:
+                    VisitStatementTables(ex.Subquery, knownCtes, includeCtes, tables, seen);
+                    break;
+                case InExpression @in:
+                    for (var i = @in.Values.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(@in.Values[i]);
+                    }
+                    if (@in.Subquery is not null)
+                    {
+                        VisitStatementTables(@in.Subquery, knownCtes, includeCtes, tables, seen);
+                    }
+                    stack.Push(@in.Expression);
+                    break;
+                case BinaryExpression bin:
+                    stack.Push(bin.Right);
+                    stack.Push(bin.Left);
+                    break;
+                case UnaryExpression un:
+                    stack.Push(un.Operand);
+                    break;
+                case FunctionCallExpression fn:
+                    if (fn.OrderBy is not null)
+                    {
+                        for (var i = fn.OrderBy.Count - 1; i >= 0; i--)
+                        {
+                            stack.Push(fn.OrderBy[i].Expression);
+                        }
+                    }
+                    if (fn.FilterWhere is not null)
+                    {
+                        stack.Push(fn.FilterWhere);
+                    }
+                    for (var i = fn.Arguments.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(fn.Arguments[i]);
+                    }
+                    break;
+                case CaseWhenExpression cw:
+                    if (cw.ElseExpression is not null)
+                    {
+                        stack.Push(cw.ElseExpression);
+                    }
+                    for (var i = cw.Branches.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(cw.Branches[i].Result);
+                        stack.Push(cw.Branches[i].Condition);
+                    }
+                    if (cw.InputExpression is not null)
+                    {
+                        stack.Push(cw.InputExpression);
+                    }
+                    break;
+                case CastExpression cast:
+                    stack.Push(cast.Expression);
+                    break;
+                case IsNullExpression isNull:
+                    stack.Push(isNull.Expression);
+                    break;
+                case BetweenExpression bet:
+                    stack.Push(bet.Upper);
+                    stack.Push(bet.Lower);
+                    stack.Push(bet.Expression);
+                    break;
+                case QuantifiedComparisonExpression qc:
+                    stack.Push(qc.Right);
+                    stack.Push(qc.Left);
+                    break;
+                case TupleExpression tup:
+                    for (var i = tup.Items.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(tup.Items[i]);
+                    }
+                    break;
+                case ArrayLiteralExpression arr:
+                    for (var i = arr.Elements.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(arr.Elements[i]);
+                    }
+                    break;
+            }
         }
     }
 
-    public static string FormatExpression(SqlExpression expr) => expr switch
+    public static string FormatExpression(SqlExpression root)
     {
-        ColumnRefExpression col => string.IsNullOrEmpty(col.SchemaName)
-            ? (string.IsNullOrEmpty(col.TableQualifier) ? col.ColumnName : $"{col.TableQualifier}.{col.ColumnName}")
-            : $"{col.SchemaName}.{col.TableQualifier}.{col.ColumnName}",
-        StarExpression star => string.IsNullOrEmpty(star.TableQualifier) ? "*" : $"{star.TableQualifier}.*",
-        LiteralExpression lit => lit.RawText,
-        ParameterExpression param => param.RawText,
-        UnaryExpression un => un.Operator.Equals("NOT", StringComparison.OrdinalIgnoreCase)
-            ? $"NOT {FormatExpression(un.Operand)}"
-            : $"{un.Operator}{FormatExpression(un.Operand)}",
-        BinaryExpression bin => $"{FormatExpression(bin.Left)} {bin.Operator} {FormatExpression(bin.Right)}",
-        FunctionCallExpression fn => FormatFunctionCall(fn),
-        CastExpression cast => cast.IsPostgresDoubleColon
-            ? $"{FormatExpression(cast.Expression)}::{cast.TargetType}"
-            : $"CAST({FormatExpression(cast.Expression)} AS {cast.TargetType})",
-        CaseWhenExpression cw => FormatCaseWhen(cw),
-        IsNullExpression isNull => $"{FormatExpression(isNull.Expression)} IS {(isNull.IsNegated ? "NOT " : "")}NULL",
-        BetweenExpression bet => $"{FormatExpression(bet.Expression)} {(bet.IsNegated ? "NOT " : "")}BETWEEN {FormatExpression(bet.Lower)} AND {FormatExpression(bet.Upper)}",
-        InExpression @in => @in.Subquery is not null
-            ? $"{FormatExpression(@in.Expression)} {(@in.IsNegated ? "NOT " : "")}IN (SELECT ...)"
-            : $"{FormatExpression(@in.Expression)} {(@in.IsNegated ? "NOT " : "")}IN ({string.Join(", ", @in.Values.Select(FormatExpression))})",
-        SubqueryExpression => "(SELECT ...)",
-        ExistsExpression ex => $"{(ex.IsNegated ? "NOT " : "")}EXISTS (SELECT ...)",
-        TupleExpression tup => $"({string.Join(", ", tup.Items.Select(FormatExpression))})",
-        ArrayLiteralExpression arr => $"ARRAY[{string.Join(", ", arr.Elements.Select(FormatExpression))}]",
-        _ => expr.ToString() ?? string.Empty
-    };
+        var sb = new StringBuilder();
+        var stack = new Stack<object>();
+        stack.Push(root);
 
-    private static string FormatFunctionCall(FunctionCallExpression fn)
-    {
-        var prefix = string.IsNullOrEmpty(fn.SchemaName) ? fn.FunctionName : $"{fn.SchemaName}.{fn.FunctionName}";
-        var args = fn.IsStarArgument
-            ? "*"
-            : string.Join(", ", fn.Arguments.Select(FormatExpression));
-        var distinct = fn.IsDistinct ? "DISTINCT " : string.Empty;
-        return $"{prefix}({distinct}{args})";
-    }
+        while (stack.Count > 0)
+        {
+            var item = stack.Pop();
+            if (item is string text)
+            {
+                sb.Append(text);
+                continue;
+            }
 
-    private static string FormatCaseWhen(CaseWhenExpression cw)
-    {
-        var sb = new StringBuilder("CASE");
-        if (cw.InputExpression is not null)
-        {
-            sb.Append(' ').Append(FormatExpression(cw.InputExpression));
+            switch ((SqlExpression)item)
+            {
+                case ColumnRefExpression col:
+                    sb.Append(string.IsNullOrEmpty(col.SchemaName)
+                        ? (string.IsNullOrEmpty(col.TableQualifier) ? col.ColumnName : $"{col.TableQualifier}.{col.ColumnName}")
+                        : $"{col.SchemaName}.{col.TableQualifier}.{col.ColumnName}");
+                    break;
+                case StarExpression star:
+                    sb.Append(string.IsNullOrEmpty(star.TableQualifier) ? "*" : $"{star.TableQualifier}.*");
+                    break;
+                case LiteralExpression lit:
+                    sb.Append(lit.RawText);
+                    break;
+                case ParameterExpression param:
+                    sb.Append(param.RawText);
+                    break;
+                case UnaryExpression un:
+                    stack.Push(un.Operand);
+                    stack.Push(un.Operator.Equals("NOT", StringComparison.OrdinalIgnoreCase) ? "NOT " : un.Operator);
+                    break;
+                case BinaryExpression bin:
+                    stack.Push(bin.Right);
+                    stack.Push($" {bin.Operator} ");
+                    stack.Push(bin.Left);
+                    break;
+                case FunctionCallExpression fn:
+                {
+                    var prefix = string.IsNullOrEmpty(fn.SchemaName) ? fn.FunctionName : $"{fn.SchemaName}.{fn.FunctionName}";
+                    var distinct = fn.IsDistinct ? "DISTINCT " : string.Empty;
+                    stack.Push(")");
+                    if (fn.IsStarArgument)
+                    {
+                        stack.Push("*");
+                    }
+                    else
+                    {
+                        for (var i = fn.Arguments.Count - 1; i >= 0; i--)
+                        {
+                            if (i < fn.Arguments.Count - 1)
+                            {
+                                stack.Push(", ");
+                            }
+                            stack.Push(fn.Arguments[i]);
+                        }
+                    }
+                    stack.Push($"{prefix}({distinct}");
+                    break;
+                }
+                case CastExpression cast:
+                    if (cast.IsPostgresDoubleColon)
+                    {
+                        stack.Push($"::{cast.TargetType}");
+                        stack.Push(cast.Expression);
+                    }
+                    else
+                    {
+                        stack.Push(")");
+                        stack.Push($" AS {cast.TargetType}");
+                        stack.Push(cast.Expression);
+                        stack.Push("CAST(");
+                    }
+                    break;
+                case CaseWhenExpression cw:
+                    stack.Push(" END");
+                    if (cw.ElseExpression is not null)
+                    {
+                        stack.Push(cw.ElseExpression);
+                        stack.Push(" ELSE ");
+                    }
+                    for (var i = cw.Branches.Count - 1; i >= 0; i--)
+                    {
+                        stack.Push(cw.Branches[i].Result);
+                        stack.Push(" THEN ");
+                        stack.Push(cw.Branches[i].Condition);
+                        stack.Push(" WHEN ");
+                    }
+                    if (cw.InputExpression is not null)
+                    {
+                        stack.Push(cw.InputExpression);
+                        stack.Push(" ");
+                    }
+                    stack.Push("CASE");
+                    break;
+                case IsNullExpression isNull:
+                    stack.Push(isNull.IsNegated ? " IS NOT NULL" : " IS NULL");
+                    stack.Push(isNull.Expression);
+                    break;
+                case BetweenExpression bet:
+                    stack.Push(bet.Upper);
+                    stack.Push(" AND ");
+                    stack.Push(bet.Lower);
+                    stack.Push(bet.IsNegated ? " NOT BETWEEN " : " BETWEEN ");
+                    stack.Push(bet.Expression);
+                    break;
+                case InExpression @in:
+                    if (@in.Subquery is not null)
+                    {
+                        stack.Push(@in.IsNegated ? " NOT IN (SELECT ...)" : " IN (SELECT ...)");
+                        stack.Push(@in.Expression);
+                    }
+                    else
+                    {
+                        stack.Push(")");
+                        for (var i = @in.Values.Count - 1; i >= 0; i--)
+                        {
+                            if (i < @in.Values.Count - 1)
+                            {
+                                stack.Push(", ");
+                            }
+                            stack.Push(@in.Values[i]);
+                        }
+                        stack.Push(@in.IsNegated ? " NOT IN (" : " IN (");
+                        stack.Push(@in.Expression);
+                    }
+                    break;
+                case SubqueryExpression:
+                    sb.Append("(SELECT ...)");
+                    break;
+                case ExistsExpression ex:
+                    sb.Append($"{(ex.IsNegated ? "NOT " : "")}EXISTS (SELECT ...)");
+                    break;
+                case TupleExpression tup:
+                    stack.Push(")");
+                    for (var i = tup.Items.Count - 1; i >= 0; i--)
+                    {
+                        if (i < tup.Items.Count - 1)
+                        {
+                            stack.Push(", ");
+                        }
+                        stack.Push(tup.Items[i]);
+                    }
+                    stack.Push("(");
+                    break;
+                case ArrayLiteralExpression arr:
+                    stack.Push("]");
+                    for (var i = arr.Elements.Count - 1; i >= 0; i--)
+                    {
+                        if (i < arr.Elements.Count - 1)
+                        {
+                            stack.Push(", ");
+                        }
+                        stack.Push(arr.Elements[i]);
+                    }
+                    stack.Push("ARRAY[");
+                    break;
+                default:
+                    sb.Append(item.ToString());
+                    break;
+            }
         }
-        foreach (var b in cw.Branches)
-        {
-            sb.Append(" WHEN ").Append(FormatExpression(b.Condition))
-              .Append(" THEN ").Append(FormatExpression(b.Result));
-        }
-        if (cw.ElseExpression is not null)
-        {
-            sb.Append(" ELSE ").Append(FormatExpression(cw.ElseExpression));
-        }
-        sb.Append(" END");
+
         return sb.ToString();
     }
 }
@@ -2733,7 +3362,7 @@ public sealed class SqlDdlCatalogBuilder
 /// </summary>
 public sealed class RecursiveDescentSqlParser
 {
-    private const int MaxRecursionDepth = 256;
+    private const int MaxRecursionDepth = 64;
 
     private IReadOnlyList<SqlToken> _tokens = [];
     private readonly List<SqlParseDiagnostic> _diagnostics = [];
@@ -2921,6 +3550,7 @@ public sealed class RecursiveDescentSqlParser
             InsertStatement => "INSERT",
             UpdateStatement => "UPDATE",
             DeleteStatement => "DELETE",
+            MergeStatement => "MERGE",
             CreateTableStatement => "CREATE_TABLE",
             CreateIndexStatement => "CREATE_INDEX",
             AlterTableAddConstraintStatement => "ALTER_TABLE",
@@ -2965,9 +3595,35 @@ public sealed class RecursiveDescentSqlParser
                 projections.Add(ToSqlProjectionItem(p));
             }
         }
+        else if (stmt is MergeStatement mrg && mrg.OutputColumns.Count > 0)
+        {
+            var aliases = SqlAstAnalyzer.BuildScopeAliases(mrg, null, null);
+            foreach (var p in SqlAstAnalyzer.ResolveProjectionList(mrg.OutputColumns, aliases, null))
+            {
+                projections.Add(ToSqlProjectionItem(p));
+            }
+        }
+
+        var ambiguousShortTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenShortTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var refTable in referencedTables)
+        {
+            var dotIdx = refTable.LastIndexOf('.');
+            var shortName = dotIdx >= 0 && dotIdx < refTable.Length - 1
+                ? refTable[(dotIdx + 1)..]
+                : refTable;
+            if (!seenShortTables.Add(shortName))
+            {
+                ambiguousShortTables.Add(shortName);
+            }
+        }
 
         var whereColumns = stmt.GetPredicateColumnReferences(catalog: null, includeNested: true)
-            .Select(r => r.QualifiedName)
+            .Select(r => !string.IsNullOrEmpty(r.TableName) &&
+                         !string.IsNullOrEmpty(r.SchemaName) &&
+                         ambiguousShortTables.Contains(r.TableName)
+                ? r.SchemaQualifiedName
+                : r.QualifiedName)
             .Where(n => !string.IsNullOrWhiteSpace(n))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -3043,6 +3699,17 @@ public sealed class RecursiveDescentSqlParser
 
         Advance();
         return true;
+    }
+
+    private bool ExpectRightParen(string context)
+    {
+        if (Match(SqlTokenKind.RightParen))
+        {
+            return true;
+        }
+
+        ReportError($"Expected closing ')' in {context}.");
+        return false;
     }
 
     private void ReportError(string message, SqlToken? token = null)
@@ -3132,6 +3799,11 @@ public sealed class RecursiveDescentSqlParser
                 Advance();
             }
         }
+
+        if (depth > 0)
+        {
+            ReportError("Expected closing ')'.");
+        }
     }
 
     private SqlSourceSpan SpanFrom(SqlToken start)
@@ -3188,8 +3860,12 @@ public sealed class RecursiveDescentSqlParser
             {
                 return ParseDeleteStatement(ctes);
             }
+            if (CheckKeyword("MERGE"))
+            {
+                return ParseMergeStatement(ctes);
+            }
 
-            ReportError("Expected SELECT, INSERT, UPDATE, or DELETE after WITH CTE clause.");
+            ReportError("Expected SELECT, INSERT, UPDATE, DELETE, or MERGE after WITH CTE clause.");
             SynchronizeStatement();
             return null;
         }
@@ -3214,6 +3890,11 @@ public sealed class RecursiveDescentSqlParser
             return ParseDeleteStatement([]);
         }
 
+        if (CheckKeyword("MERGE"))
+        {
+            return ParseMergeStatement([]);
+        }
+
         if (CheckKeyword("CREATE"))
         {
             return ParseCreateStatement();
@@ -3224,7 +3905,7 @@ public sealed class RecursiveDescentSqlParser
             return ParseAlterStatement();
         }
 
-        if (CheckAnyKeyword("DROP", "PRAGMA", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN", "ANALYZE", "SET", "MERGE"))
+        if (CheckAnyKeyword("DROP", "PRAGMA", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN", "ANALYZE", "SET"))
         {
             SkipUntilStatementEnd();
             return null;
@@ -3275,7 +3956,7 @@ public sealed class RecursiveDescentSqlParser
                     }
                 }
 
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("CTE column list");
             }
 
             if (!MatchKeyword("AS"))
@@ -3344,9 +4025,11 @@ public sealed class RecursiveDescentSqlParser
                 withCtes = ParseWithCtes();
             }
 
+            var isParenthesized = Check(SqlTokenKind.LeftParen);
             var left = ParseSelectCore(withCtes);
 
-            // Handle set operations: UNION [ALL], INTERSECT [ALL], EXCEPT [ALL]
+            // Handle set operations: UNION [ALL], INTERSECT [ALL], EXCEPT [ALL] in O(N)
+            var unionOps = new List<(SetOperationKind Kind, SelectStatement Right, SqlSourceSpan Span)>();
             while (!IsAtEnd && CheckAnyKeyword("UNION", "INTERSECT", "EXCEPT"))
             {
                 var opStart = Current;
@@ -3367,23 +4050,85 @@ public sealed class RecursiveDescentSqlParser
                     opKind = SetOperationKind.Except;
                 }
 
-                var right = ParseSelectQuery([]);
-                left = left with
+                var right = ParseSelectCore([]);
+                unionOps.Add((opKind, right, SpanFrom(opStart)));
+            }
+
+            if (unionOps.Count > 0)
+            {
+                var nextUnion = new SetOperationClause(unionOps[^1].Kind, unionOps[^1].Right, unionOps[^1].Span);
+                for (var i = unionOps.Count - 2; i >= 0; i--)
                 {
-                    Union = new SetOperationClause(opKind, right, SpanFrom(opStart))
-                };
+                    var curr = unionOps[i].Right;
+                    var updated = curr.Union is null
+                        ? curr with { Union = nextUnion }
+                        : AttachUnionTail(curr, nextUnion);
+                    nextUnion = new SetOperationClause(unionOps[i].Kind, updated, unionOps[i].Span);
+                }
+
+                left = left.Union is null
+                    ? left with { Union = nextUnion }
+                    : AttachUnionTail(left, nextUnion);
             }
 
-            // Handle trailing ORDER BY / LIMIT / OFFSET after parenthesized UNION or final branch
-            if (left.OrderBy.Count == 0 && CheckKeyword("ORDER"))
+            // Handle trailing ORDER BY / LIMIT / OFFSET / FETCH after parenthesized SELECT or set-operation chain
+            if (unionOps.Count > 0 || isParenthesized)
             {
-                left = left with { OrderBy = ParseOrderByClause() };
-            }
+                IReadOnlyList<OrderByItem>? outerOrderBy = null;
+                if (CheckKeyword("ORDER"))
+                {
+                    outerOrderBy = ParseOrderByClause();
+                }
 
-            if (left.Limit is null && left.Offset is null && (CheckKeyword("LIMIT") || CheckKeyword("OFFSET")))
-            {
-                var (limit, offset) = ParseLimitOffsetClause();
-                left = left with { Limit = limit, Offset = offset };
+                SqlExpression? outerLimit = null;
+                SqlExpression? outerOffset = null;
+                var hasOuterLimitOrOffset = CheckKeyword("LIMIT") || CheckKeyword("OFFSET") || CheckKeyword("FETCH");
+                if (hasOuterLimitOrOffset)
+                {
+                    (outerLimit, outerOffset) = ParseLimitOffsetClause();
+                }
+
+                if (outerOrderBy is not null || hasOuterLimitOrOffset)
+                {
+                    var putOrderInSetOp = outerOrderBy is not null && left.OrderBy.Count > 0;
+                    var putLimitInSetOp = hasOuterLimitOrOffset && (left.Limit is not null || left.Offset is not null);
+
+                    var collidesWithExistingSetOp =
+                        (putOrderInSetOp && left.SetOpOrderBy is not null) ||
+                        (putLimitInSetOp && (left.SetOpLimit is not null || left.SetOpOffset is not null));
+
+                    if (collidesWithExistingSetOp)
+                    {
+                        var archived = new List<SetOpTrailingClause>(left.ExtraSetOpClauses ?? []);
+                        archived.Add(new SetOpTrailingClause(left.SetOpOrderBy, left.SetOpLimit, left.SetOpOffset));
+                        left = left with
+                        {
+                            OrderBy = !putOrderInSetOp && outerOrderBy is not null ? outerOrderBy : left.OrderBy,
+                            Limit = !putLimitInSetOp && hasOuterLimitOrOffset ? outerLimit : left.Limit,
+                            Offset = !putLimitInSetOp && hasOuterLimitOrOffset ? outerOffset : left.Offset,
+                            SetOpOrderBy = putOrderInSetOp ? outerOrderBy : null,
+                            SetOpLimit = putLimitInSetOp ? outerLimit : null,
+                            SetOpOffset = putLimitInSetOp ? outerOffset : null,
+                            ExtraSetOpClauses = archived
+                        };
+                    }
+                    else
+                    {
+                        if (outerOrderBy is not null)
+                        {
+                            left = left.OrderBy.Count == 0
+                                ? left with { OrderBy = outerOrderBy }
+                                : left with { SetOpOrderBy = outerOrderBy };
+                        }
+
+                        if (hasOuterLimitOrOffset)
+                        {
+                            left = left.Limit is null && left.Offset is null
+                                ? left with { Limit = outerLimit, Offset = outerOffset }
+                                : left with { SetOpLimit = outerLimit, SetOpOffset = outerOffset };
+                        }
+                    }
+                }
             }
 
             return left;
@@ -3392,6 +4137,30 @@ public sealed class RecursiveDescentSqlParser
         {
             ExitRecursion();
         }
+    }
+
+    private static SelectStatement AttachUnionTail(SelectStatement head, SetOperationClause newTail)
+    {
+        if (head.Union is null)
+        {
+            return head with { Union = newTail };
+        }
+
+        var chain = new List<(SelectStatement Stmt, SetOperationClause Clause)>();
+        var curr = head;
+        while (curr.Union is not null)
+        {
+            chain.Add((curr, curr.Union));
+            curr = curr.Union.Select;
+        }
+
+        var updated = curr with { Union = newTail };
+        for (var i = chain.Count - 1; i >= 0; i--)
+        {
+            updated = chain[i].Stmt with { Union = chain[i].Clause with { Select = updated } };
+        }
+
+        return updated;
     }
 
     private SelectStatement ParseSelectCore(IReadOnlyList<WithCteClause> withCtes)
@@ -3432,7 +4201,7 @@ public sealed class RecursiveDescentSqlParser
             if (Match(SqlTokenKind.LeftParen))
             {
                 topCount = ParseExpression();
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("TOP clause");
             }
             else
             {
@@ -3448,6 +4217,10 @@ public sealed class RecursiveDescentSqlParser
         }
 
         var projections = ParseProjectionList();
+        if (projections.Count == 0)
+        {
+            ReportError("Expected at least one projection expression after SELECT.");
+        }
 
         // Optional T-SQL SELECT ... INTO #temp
         if (MatchKeyword("INTO"))
@@ -3507,9 +4280,10 @@ public sealed class RecursiveDescentSqlParser
             having = ParseExpression();
         }
 
+        IReadOnlyList<WindowSpecification>? windowDefs = null;
         if (MatchKeyword("WINDOW"))
         {
-            SkipWindowDefinitions();
+            windowDefs = ParseWindowDefinitions();
         }
 
         IReadOnlyList<OrderByItem> orderBy = CheckKeyword("ORDER") ? ParseOrderByClause() : [];
@@ -3537,12 +4311,14 @@ public sealed class RecursiveDescentSqlParser
             limit,
             offset,
             Union: null,
-            SpanFrom(start));
+            SpanFrom(start),
+            windowDefs);
     }
 
     private IReadOnlyList<SelectProjection> ParseProjectionList()
     {
         var projections = new List<SelectProjection>();
+        var expectingProjectionAfterComma = false;
 
         while (!IsAtEnd)
         {
@@ -3550,9 +4326,22 @@ public sealed class RecursiveDescentSqlParser
                 Check(SqlTokenKind.Semicolon) ||
                 Check(SqlTokenKind.RightParen))
             {
+                if (expectingProjectionAfterComma)
+                {
+                    ReportError("Expected projection expression after ',' in SELECT list.");
+                    expectingProjectionAfterComma = false;
+                }
                 break;
             }
 
+            if (expectingProjectionAfterComma && Check(SqlTokenKind.Comma))
+            {
+                ReportError("Unexpected ',' in SELECT list.");
+                Advance();
+                continue;
+            }
+
+            expectingProjectionAfterComma = false;
             var itemStart = Current;
             SqlExpression expr;
 
@@ -3577,6 +4366,13 @@ public sealed class RecursiveDescentSqlParser
             {
                 break;
             }
+
+            expectingProjectionAfterComma = true;
+        }
+
+        if (expectingProjectionAfterComma)
+        {
+            ReportError("Expected projection expression after ',' in SELECT list.");
         }
 
         return projections;
@@ -3647,7 +4443,7 @@ public sealed class RecursiveDescentSqlParser
 
             // Parenthesized table source (e.g. FROM (orders o))
             var inner = ParseTableSource();
-            Match(SqlTokenKind.RightParen);
+            ExpectRightParen("parenthesized table source");
             return inner;
         }
 
@@ -3709,7 +4505,7 @@ public sealed class RecursiveDescentSqlParser
             }
         }
 
-        Match(SqlTokenKind.RightParen);
+        ExpectRightParen("column name list");
         return cols;
     }
 
@@ -3817,7 +4613,7 @@ public sealed class RecursiveDescentSqlParser
                         break;
                     }
                 }
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("CTE column list");
             }
         }
 
@@ -3922,6 +4718,19 @@ public sealed class RecursiveDescentSqlParser
                     MatchKeyword("ONLY");
                 }
             }
+            else if (MatchKeyword("FETCH"))
+            {
+                if (!MatchKeyword("NEXT"))
+                {
+                    MatchKeyword("FIRST");
+                }
+                limit = ParseExpression();
+                if (!MatchKeyword("ROW"))
+                {
+                    MatchKeyword("ROWS");
+                }
+                MatchKeyword("ONLY");
+            }
             else
             {
                 break;
@@ -3931,28 +4740,31 @@ public sealed class RecursiveDescentSqlParser
         return (limit, offset);
     }
 
-    private void SkipWindowDefinitions()
+    private IReadOnlyList<WindowSpecification> ParseWindowDefinitions()
     {
+        var defs = new List<WindowSpecification>();
         while (!IsAtEnd)
         {
-            if (!TryReadIdentifier(out _, allowNonReservedKeyword: true))
+            if (!TryReadIdentifier(out var winName, allowNonReservedKeyword: true))
             {
                 break;
             }
             MatchKeyword("AS");
-            SkipBalancedParens();
+            var spec = ParseWindowSpecification() with { WindowName = winName };
+            defs.Add(spec);
             if (!Match(SqlTokenKind.Comma))
             {
                 break;
             }
         }
+        return defs;
     }
 
     private void SkipForLockingClause()
     {
         Advance(); // FOR
         while (!IsAtEnd && !Check(SqlTokenKind.Semicolon) && !CheckKeyword("GO") &&
-               !CheckAnyKeyword("UNION", "INTERSECT", "EXCEPT", "LIMIT", "OFFSET") &&
+               !CheckAnyKeyword("UNION", "INTERSECT", "EXCEPT", "LIMIT", "OFFSET", "FETCH") &&
                !Check(SqlTokenKind.RightParen))
         {
             if (Check(SqlTokenKind.LeftParen))
@@ -3980,7 +4792,10 @@ public sealed class RecursiveDescentSqlParser
         MatchKeyword("INTO");
 
         var tableStart = Current;
-        TryReadQualifiedName(out var schema, out var tableName);
+        if (!TryReadQualifiedName(out var schema, out var tableName))
+        {
+            ReportError("Expected target table name in INSERT statement.");
+        }
         string? alias = null;
         var hasAs = false;
         if (MatchKeyword("AS"))
@@ -4011,7 +4826,7 @@ public sealed class RecursiveDescentSqlParser
                     break;
                 }
             }
-            Match(SqlTokenKind.RightParen);
+            ExpectRightParen("INSERT column list");
         }
 
         IReadOnlyList<SelectProjection> outputColumns = CheckKeyword("OUTPUT") ? ParseOutputClause() : [];
@@ -4021,7 +4836,10 @@ public sealed class RecursiveDescentSqlParser
 
         if (MatchKeyword("DEFAULT"))
         {
-            MatchKeyword("VALUES");
+            if (!MatchKeyword("VALUES"))
+            {
+                ReportError("Expected VALUES after DEFAULT in INSERT statement.");
+            }
             defaultValues = true;
         }
         else if (MatchKeyword("VALUES"))
@@ -4051,7 +4869,7 @@ public sealed class RecursiveDescentSqlParser
                         break;
                     }
                 }
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("VALUES row");
                 valuesRows.Add(row);
 
                 if (!Match(SqlTokenKind.Comma))
@@ -4063,6 +4881,10 @@ public sealed class RecursiveDescentSqlParser
         else if (CheckKeyword("SELECT") || CheckKeyword("WITH") || Check(SqlTokenKind.LeftParen))
         {
             selectSource = ParseSelectQuery([]);
+        }
+        else
+        {
+            ReportError("Expected VALUES, SELECT, or DEFAULT VALUES in INSERT statement.");
         }
 
         OnConflictClause? onConflict = null;
@@ -4149,7 +4971,10 @@ public sealed class RecursiveDescentSqlParser
         MatchKeyword("UPDATE");
 
         var tableStart = Current;
-        TryReadQualifiedName(out var schema, out var tableName);
+        if (!TryReadQualifiedName(out var schema, out var tableName))
+        {
+            ReportError("Expected target table name in UPDATE statement.");
+        }
         var (alias, hasAs) = ParseOptionalTableAlias();
         var targetTable = new NamedTableSource(schema, tableName, alias, hasAs, SpanFrom(tableStart));
 
@@ -4157,6 +4982,10 @@ public sealed class RecursiveDescentSqlParser
         if (MatchKeyword("SET"))
         {
             assignments.AddRange(ParseSetAssignments());
+        }
+        else
+        {
+            ReportError("Expected SET clause in UPDATE statement.");
         }
 
         IReadOnlyList<SelectProjection> outputColumns = CheckKeyword("OUTPUT") ? ParseOutputClause() : [];
@@ -4255,13 +5084,18 @@ public sealed class RecursiveDescentSqlParser
 
         var hasFrom = MatchKeyword("FROM");
         var tableStart = Current;
-        TryReadQualifiedName(out var schema, out var tableName);
+        var hasTarget = TryReadQualifiedName(out var schema, out var tableName);
 
         // Support T-SQL `DELETE alias FROM table alias ...`
         if (!hasFrom && MatchKeyword("FROM"))
         {
             tableStart = Current;
-            TryReadQualifiedName(out schema, out tableName);
+            hasTarget = TryReadQualifiedName(out schema, out tableName);
+        }
+
+        if (!hasTarget)
+        {
+            ReportError("Expected target table name in DELETE statement.");
         }
 
         var (alias, hasAs) = ParseOptionalTableAlias();
@@ -4270,9 +5104,14 @@ public sealed class RecursiveDescentSqlParser
         IReadOnlyList<SelectProjection> outputColumns = CheckKeyword("OUTPUT") ? ParseOutputClause() : [];
 
         TableSource? usingClause = null;
+        var additionalUsings = new List<TableSource>();
         if (MatchKeyword("USING"))
         {
             usingClause = ParseTableSource();
+            while (Match(SqlTokenKind.Comma))
+            {
+                additionalUsings.Add(ParseTableSource());
+            }
         }
 
         var joins = new List<JoinClause>();
@@ -4296,6 +5135,129 @@ public sealed class RecursiveDescentSqlParser
             joins,
             where,
             returning,
+            outputColumns,
+            SpanFrom(start),
+            additionalUsings.Count > 0 ? additionalUsings : null);
+    }
+
+    private MergeStatement ParseMergeStatement(IReadOnlyList<WithCteClause> withCtes)
+    {
+        var start = Current;
+        MatchKeyword("MERGE");
+        MatchKeyword("INTO");
+
+        var tableStart = Current;
+        if (!TryReadQualifiedName(out var schema, out var tableName))
+        {
+            ReportError("Expected target table name in MERGE statement.");
+        }
+
+        var (alias, hasAs) = ParseOptionalTableAlias();
+        var targetTable = new NamedTableSource(schema, tableName, alias, hasAs, SpanFrom(tableStart));
+
+        if (!MatchKeyword("USING"))
+        {
+            ReportError("Expected USING in MERGE statement.");
+        }
+
+        var usingSource = ParseTableSource();
+        SqlExpression? onCondition = null;
+        if (MatchKeyword("ON"))
+        {
+            onCondition = ParseExpression();
+        }
+        else
+        {
+            ReportError("Expected ON condition in MERGE statement.");
+        }
+
+        var actionExpressions = new List<SqlExpression>();
+        IReadOnlyList<SelectProjection> outputColumns = [];
+
+        while (!IsAtEnd && !Check(SqlTokenKind.Semicolon) && !CheckKeyword("GO"))
+        {
+            if (CheckKeyword("OUTPUT"))
+            {
+                outputColumns = ParseOutputClause();
+                break;
+            }
+
+            if (MatchKeyword("WHEN"))
+            {
+                MatchKeyword("NOT");
+                if (Current.IsIdentifierLike && Current.Value.Equals("MATCHED", StringComparison.OrdinalIgnoreCase))
+                {
+                    Advance();
+                }
+
+                if (MatchKeyword("BY") && Current.IsIdentifierLike)
+                {
+                    Advance(); // SOURCE / TARGET
+                }
+
+                if (MatchKeyword("AND"))
+                {
+                    actionExpressions.Add(ParseExpression());
+                }
+
+                MatchKeyword("THEN");
+
+                if (MatchKeyword("UPDATE"))
+                {
+                    MatchKeyword("SET");
+                    foreach (var assign in ParseSetAssignments())
+                    {
+                        actionExpressions.Add(assign.Value);
+                    }
+                }
+                else if (MatchKeyword("DELETE"))
+                {
+                    // no extra expressions
+                }
+                else if (MatchKeyword("INSERT"))
+                {
+                    if (Check(SqlTokenKind.LeftParen))
+                    {
+                        SkipBalancedParens();
+                    }
+
+                    if (MatchKeyword("VALUES") && Match(SqlTokenKind.LeftParen))
+                    {
+                        while (!IsAtEnd && !Check(SqlTokenKind.RightParen))
+                        {
+                            if (MatchKeyword("DEFAULT"))
+                            {
+                                actionExpressions.Add(new LiteralExpression(SqlLiteralKind.Null, "DEFAULT", null, Current.Span));
+                            }
+                            else
+                            {
+                                actionExpressions.Add(ParseExpression());
+                            }
+                            if (!Match(SqlTokenKind.Comma))
+                            {
+                                break;
+                            }
+                        }
+                        ExpectRightParen("MERGE INSERT VALUES");
+                    }
+                    else if (MatchKeyword("DEFAULT"))
+                    {
+                        MatchKeyword("VALUES");
+                    }
+                }
+
+                continue;
+            }
+
+            break;
+        }
+
+        return new MergeStatement(
+            withCtes,
+            targetTable,
+            usingSource,
+            onCondition,
+            actionExpressions,
             outputColumns,
             SpanFrom(start));
     }
@@ -4396,7 +5358,10 @@ public sealed class RecursiveDescentSqlParser
             ifNotExists = true;
         }
 
-        TryReadQualifiedName(out var schema, out var tableName);
+        if (!TryReadQualifiedName(out var schema, out var tableName))
+        {
+            ReportError("Expected table name in CREATE TABLE statement.");
+        }
 
         var columns = new List<ColumnDefinition>();
         var constraints = new List<TableConstraintDefinition>();
@@ -4438,7 +5403,11 @@ public sealed class RecursiveDescentSqlParser
                 }
             }
 
-            Match(SqlTokenKind.RightParen);
+            ExpectRightParen("CREATE TABLE definition");
+        }
+        else
+        {
+            ReportError("Expected '(' starting column definitions in CREATE TABLE statement.");
         }
 
         // Skip trailing table options (WITHOUT ROWID, STRICT, TABLESPACE, etc.)
@@ -4557,7 +5526,7 @@ public sealed class RecursiveDescentSqlParser
             if (Match(SqlTokenKind.LeftParen))
             {
                 checkExpr = ParseExpression();
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("CHECK constraint");
             }
             return new TableConstraintDefinition(
                 constraintName,
@@ -4701,7 +5670,7 @@ public sealed class RecursiveDescentSqlParser
                 if (Match(SqlTokenKind.LeftParen))
                 {
                     defaultValue = ParseExpression();
-                    Match(SqlTokenKind.RightParen);
+                    ExpectRightParen("DEFAULT constraint");
                 }
                 else
                 {
@@ -4732,16 +5701,16 @@ public sealed class RecursiveDescentSqlParser
                 if (Match(SqlTokenKind.LeftParen))
                 {
                     checkExpr = ParseExpression();
-                    Match(SqlTokenKind.RightParen);
+                    ExpectRightParen("column CHECK constraint");
                 }
                 continue;
             }
 
             if (MatchKeyword("COLLATE"))
             {
-                if (Current.IsIdentifierLike || Current.Kind == SqlTokenKind.StringLiteral)
+                if (!TryReadCollationName())
                 {
-                    Advance();
+                    ReportError("Expected collation name after COLLATE.");
                 }
                 continue;
             }
@@ -4820,7 +5789,26 @@ public sealed class RecursiveDescentSqlParser
                     }
                 }
 
-                // Optional operator class / collation before ASC/DESC
+                // Optional collation and PostgreSQL operator class (e.g. text_pattern_ops, schema.opclass) before ASC/DESC
+                if (MatchKeyword("COLLATE"))
+                {
+                    if (!TryReadCollationName())
+                    {
+                        ReportError("Expected collation name after COLLATE.");
+                    }
+                }
+
+                if (!Check(SqlTokenKind.Comma) && !Check(SqlTokenKind.RightParen) &&
+                    !CheckAnyKeyword("ASC", "DESC", "NULLS") &&
+                    Current.IsIdentifierLike)
+                {
+                    TryReadQualifiedName(out _, out _);
+                    if (Check(SqlTokenKind.LeftParen))
+                    {
+                        SkipBalancedParens();
+                    }
+                }
+
                 var dir = SortDirection.Ascending;
                 if (MatchKeyword("ASC"))
                 {
@@ -4859,7 +5847,7 @@ public sealed class RecursiveDescentSqlParser
                 }
             }
 
-            Match(SqlTokenKind.RightParen);
+            ExpectRightParen("CREATE INDEX column list");
         }
 
         var includeCols = new List<string>();
@@ -4952,7 +5940,7 @@ public sealed class RecursiveDescentSqlParser
             }
         }
 
-        Match(SqlTokenKind.RightParen);
+        ExpectRightParen("column name list");
         return cols;
     }
 
@@ -5015,6 +6003,11 @@ public sealed class RecursiveDescentSqlParser
         }
 
         sb.Append(first);
+
+        while (Match(SqlTokenKind.Dot) && TryReadMemberName(out var member))
+        {
+            sb.Append('.').Append(member);
+        }
 
         // Multi-word SQL data types: DOUBLE PRECISION, CHARACTER VARYING, TIMESTAMP WITH TIME ZONE, etc.
         while (!IsAtEnd)
@@ -5168,19 +6161,30 @@ public sealed class RecursiveDescentSqlParser
 
     private SqlExpression ParseNotExpression()
     {
-        if (MatchKeyword("NOT"))
+        var notTokens = new List<SqlToken>();
+        while (MatchKeyword("NOT"))
         {
             var notTok = _tokens[_index - 1];
             if (CheckKeyword("EXISTS"))
             {
-                return ParseExistsExpression(isNegated: true, startToken: notTok);
+                SqlExpression existsExpr = ParseExistsExpression(isNegated: true, startToken: notTok);
+                for (var i = notTokens.Count - 1; i >= 0; i--)
+                {
+                    existsExpr = new UnaryExpression("NOT", existsExpr, MergeSpan(notTokens[i].Span, existsExpr.Span));
+                }
+                return existsExpr;
             }
 
-            var operand = ParseNotExpression();
-            return new UnaryExpression("NOT", operand, MergeSpan(notTok.Span, operand.Span));
+            notTokens.Add(notTok);
         }
 
-        return ParseComparisonExpression();
+        var expr = ParseComparisonExpression();
+        for (var i = notTokens.Count - 1; i >= 0; i--)
+        {
+            expr = new UnaryExpression("NOT", expr, MergeSpan(notTokens[i].Span, expr.Span));
+        }
+
+        return expr;
     }
 
     private SqlExpression ParseComparisonExpression()
@@ -5224,7 +6228,7 @@ public sealed class RecursiveDescentSqlParser
                     }
                 }
 
-                var closeTok = Match(SqlTokenKind.RightParen) ? _tokens[_index - 1] : Current;
+                var closeTok = ExpectRightParen("IN expression") ? _tokens[_index - 1] : Current;
                 left = new InExpression(left, isNegated, subquery, values, MergeSpan(left.Span, closeTok.Span));
                 continue;
             }
@@ -5359,14 +6363,19 @@ public sealed class RecursiveDescentSqlParser
 
     private SqlExpression ParseUnaryExpression()
     {
-        if (Current.Kind is SqlTokenKind.Plus or SqlTokenKind.Minus or SqlTokenKind.Tilde)
+        var ops = new List<SqlToken>();
+        while (Current.Kind is SqlTokenKind.Plus or SqlTokenKind.Minus or SqlTokenKind.Tilde)
         {
-            var op = Advance();
-            var operand = ParseUnaryExpression();
-            return new UnaryExpression(op.Value, operand, MergeSpan(op.Span, operand.Span));
+            ops.Add(Advance());
         }
 
-        return ParsePostfixExpression();
+        var expr = ParsePostfixExpression();
+        for (var i = ops.Count - 1; i >= 0; i--)
+        {
+            expr = new UnaryExpression(ops[i].Value, expr, MergeSpan(ops[i].Span, expr.Span));
+        }
+
+        return expr;
     }
 
     private SqlExpression ParsePostfixExpression()
@@ -5385,8 +6394,20 @@ public sealed class RecursiveDescentSqlParser
             if (Match(SqlTokenKind.LeftBracket))
             {
                 var idxExpr = ParseExpression();
-                Match(SqlTokenKind.RightBracket);
+                if (!Match(SqlTokenKind.RightBracket))
+                {
+                    ReportError("Expected closing ']' in index expression.");
+                }
                 expr = new BinaryExpression(expr, "[]", idxExpr, SpanFromStart(expr.Span));
+                continue;
+            }
+
+            if (MatchKeyword("COLLATE"))
+            {
+                if (!TryReadCollationName())
+                {
+                    ReportError("Expected collation name after COLLATE.");
+                }
                 continue;
             }
 
@@ -5473,14 +6494,17 @@ public sealed class RecursiveDescentSqlParser
                         break;
                     }
                 }
-                Match(SqlTokenKind.RightBracket);
+                if (!Match(SqlTokenKind.RightBracket))
+                {
+                    ReportError("Expected closing ']' in ARRAY literal.");
+                }
                 return new ArrayLiteralExpression(elements, SpanFrom(tok));
             }
 
             if (Match(SqlTokenKind.LeftParen))
             {
                 var sub = ParseSelectQuery([]);
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("ARRAY subquery");
                 return new SubqueryExpression(sub, SpanFrom(tok));
             }
         }
@@ -5490,7 +6514,7 @@ public sealed class RecursiveDescentSqlParser
             if (CheckKeyword("SELECT") || CheckKeyword("WITH"))
             {
                 var sub = ParseSelectQuery([]);
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("scalar subquery");
                 return new SubqueryExpression(sub, SpanFrom(tok));
             }
 
@@ -5506,11 +6530,11 @@ public sealed class RecursiveDescentSqlParser
                         break;
                     }
                 }
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("tuple expression");
                 return new TupleExpression(items, SpanFrom(tok));
             }
 
-            Match(SqlTokenKind.RightParen);
+            ExpectRightParen("parenthesized expression");
             return first;
         }
 
@@ -5589,7 +6613,7 @@ public sealed class RecursiveDescentSqlParser
         }
 
         var sub = ParseSelectQuery([]);
-        Match(SqlTokenKind.RightParen);
+        ExpectRightParen("EXISTS subquery");
         return new ExistsExpression(sub, isNegated, SpanFrom(startToken));
     }
 
@@ -5651,21 +6675,21 @@ public sealed class RecursiveDescentSqlParser
             {
                 _ = ParseExpression(); // optional style arg
             }
-            Match(SqlTokenKind.RightParen);
+            ExpectRightParen("CONVERT expression");
             return new CastExpression(expr, targetType, IsPostgresDoubleColon: false, SpanFrom(start));
         }
 
         var inner = ParseExpression();
         MatchKeyword("AS");
         var castType = ParseDataTypeName();
-        Match(SqlTokenKind.RightParen);
+        ExpectRightParen("CAST expression");
         return new CastExpression(inner, castType, IsPostgresDoubleColon: false, SpanFrom(start));
     }
 
     private FunctionCallExpression ParseFunctionCall(string? schema, string fnName, SqlToken start)
     {
         var isDistinct = MatchKeyword("DISTINCT");
-        var args = ParseCallArguments(out var isStarArg);
+        var args = ParseCallArguments(out var isStarArg, out var orderBy);
 
         SqlExpression? filterWhere = null;
         if (MatchKeyword("FILTER"))
@@ -5674,7 +6698,7 @@ public sealed class RecursiveDescentSqlParser
             {
                 MatchKeyword("WHERE");
                 filterWhere = ParseExpression();
-                Match(SqlTokenKind.RightParen);
+                ExpectRightParen("FILTER clause");
             }
         }
 
@@ -5692,13 +6716,18 @@ public sealed class RecursiveDescentSqlParser
             isStarArg,
             filterWhere,
             overClause,
-            SpanFrom(start));
+            SpanFrom(start),
+            orderBy);
     }
 
-    private List<SqlExpression> ParseCallArguments(out bool isStarArg)
+    private List<SqlExpression> ParseCallArguments(out bool isStarArg) =>
+        ParseCallArguments(out isStarArg, out _);
+
+    private List<SqlExpression> ParseCallArguments(out bool isStarArg, out IReadOnlyList<OrderByItem>? orderBy)
     {
         var args = new List<SqlExpression>();
         isStarArg = false;
+        orderBy = null;
 
         if (Match(SqlTokenKind.RightParen))
         {
@@ -5716,11 +6745,20 @@ public sealed class RecursiveDescentSqlParser
 
         while (!IsAtEnd && !Check(SqlTokenKind.RightParen))
         {
+            if (CheckKeyword("ORDER"))
+            {
+                break;
+            }
+
             var before = _index;
             args.Add(ParseExpression());
             if (Match(SqlTokenKind.Comma) || MatchKeyword("FROM") || MatchKeyword("FOR"))
             {
                 continue;
+            }
+            if (CheckKeyword("ORDER"))
+            {
+                break;
             }
             if (!Check(SqlTokenKind.RightParen) && _index == before)
             {
@@ -5729,7 +6767,12 @@ public sealed class RecursiveDescentSqlParser
             break;
         }
 
-        Match(SqlTokenKind.RightParen);
+        if (CheckKeyword("ORDER"))
+        {
+            orderBy = ParseOrderByClause();
+        }
+
+        ExpectRightParen("function call arguments");
         return args;
     }
 
@@ -5738,9 +6781,19 @@ public sealed class RecursiveDescentSqlParser
         var start = Current;
         var partitionBy = new List<SqlExpression>();
         IReadOnlyList<OrderByItem> orderBy = [];
+        var frameExprs = new List<SqlExpression>();
+        string? windowName = null;
 
         if (Match(SqlTokenKind.LeftParen))
         {
+            if (Current.IsIdentifierLike &&
+                !CheckAnyKeyword("PARTITION", "ORDER", "ROWS", "RANGE") &&
+                !Current.Value.Equals("GROUPS", StringComparison.OrdinalIgnoreCase) &&
+                !Current.Value.Equals("EXCLUDE", StringComparison.OrdinalIgnoreCase))
+            {
+                TryReadIdentifier(out windowName, allowNonReservedKeyword: true);
+            }
+
             if (MatchKeyword("PARTITION"))
             {
                 MatchKeyword("BY");
@@ -5759,21 +6812,148 @@ public sealed class RecursiveDescentSqlParser
                 orderBy = ParseOrderByClause();
             }
 
-            // Skip optional frame specification (ROWS/RANGE BETWEEN ...)
-            while (!IsAtEnd && !Check(SqlTokenKind.RightParen))
+            if (CheckAnyKeyword("ROWS", "RANGE") ||
+                (Current.IsIdentifierLike && Current.Value.Equals("GROUPS", StringComparison.OrdinalIgnoreCase)))
             {
                 Advance();
+                if (MatchKeyword("BETWEEN"))
+                {
+                    ParseWindowFrameBound(frameExprs);
+                    if (!MatchKeyword("AND"))
+                    {
+                        ReportError("Expected AND in window frame BETWEEN clause.");
+                    }
+                    ParseWindowFrameBound(frameExprs);
+                }
+                else
+                {
+                    ParseWindowFrameBound(frameExprs);
+                }
+
+                if (Current.IsIdentifierLike && Current.Value.Equals("EXCLUDE", StringComparison.OrdinalIgnoreCase))
+                {
+                    Advance();
+                    if (MatchKeyword("CURRENT"))
+                    {
+                        MatchKeyword("ROW");
+                    }
+                    else if (MatchKeyword("NO"))
+                    {
+                        if (Current.IsIdentifierLike)
+                        {
+                            Advance();
+                        }
+                    }
+                    else if (CheckKeyword("GROUP") || CheckKeyword("TIES"))
+                    {
+                        Advance();
+                    }
+                }
             }
 
-            Match(SqlTokenKind.RightParen);
+            if (!IsAtEnd && !Check(SqlTokenKind.RightParen))
+            {
+                ReportError($"Unexpected token '{Current.Text}' in window specification.");
+            }
+
+            // Balanced recovery skip until closing ')' of window specification
+            var nestedParenDepth = 0;
+            while (!IsAtEnd)
+            {
+                if (Check(SqlTokenKind.LeftParen))
+                {
+                    nestedParenDepth++;
+                    Advance();
+                }
+                else if (Check(SqlTokenKind.RightParen))
+                {
+                    if (nestedParenDepth == 0)
+                    {
+                        break;
+                    }
+                    nestedParenDepth--;
+                    Advance();
+                }
+                else
+                {
+                    Advance();
+                }
+            }
+
+            ExpectRightParen("window specification");
+        }
+        else if (TryReadIdentifier(out var refName, allowNonReservedKeyword: true))
+        {
+            windowName = refName;
+        }
+        else
+        {
+            ReportError("Expected '(' or window name after OVER.");
         }
 
-        return new WindowSpecification(partitionBy, orderBy, SpanFrom(start));
+        return new WindowSpecification(
+            partitionBy,
+            orderBy,
+            SpanFrom(start),
+            frameExprs.Count > 0 ? frameExprs : null,
+            windowName);
+    }
+
+    private void ParseWindowFrameBound(List<SqlExpression> frameExprs)
+    {
+        if (MatchKeyword("UNBOUNDED"))
+        {
+            if (!MatchKeyword("PRECEDING"))
+            {
+                MatchKeyword("FOLLOWING");
+            }
+            return;
+        }
+
+        if (MatchKeyword("CURRENT"))
+        {
+            MatchKeyword("ROW");
+            return;
+        }
+
+        frameExprs.Add(ParseExpression());
+        if (!MatchKeyword("PRECEDING"))
+        {
+            MatchKeyword("FOLLOWING");
+        }
     }
 
     #endregion
 
     #region Identifier & Helper Predicates
+
+    private bool TryReadCollationName()
+    {
+        if (TryReadQualifiedName(out _, out _))
+        {
+            return true;
+        }
+
+        if (Current.Kind == SqlTokenKind.StringLiteral)
+        {
+            Advance();
+            while (Match(SqlTokenKind.Dot))
+            {
+                if (Current.Kind == SqlTokenKind.StringLiteral)
+                {
+                    Advance();
+                }
+                else if (!TryReadMemberName(out _))
+                {
+                    ReportError("Expected collation name after '.' in COLLATE clause.");
+                    break;
+                }
+            }
+            return true;
+        }
+
+        return false;
+    }
 
     private bool TryReadQualifiedName(out string? schema, out string name)
     {

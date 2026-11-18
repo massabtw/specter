@@ -90,6 +90,7 @@ export default function SpecterStudioPage() {
   const [wiretapQuery, setWiretapQuery] = useState("");
   const [wiretapLoading, setWiretapLoading] = useState(false);
   const [recordLoading, setRecordLoading] = useState(false);
+  const [recordError, setRecordError] = useState<string | null>(null);
   const [replayResult, setReplayResult] = useState<ReplayComparisonDto | null>(
     null
   );
@@ -100,6 +101,20 @@ export default function SpecterStudioPage() {
   wiretapQueryRef.current = wiretapQuery;
   const activeRepoRef = useRef(activeRepoPath);
   activeRepoRef.current = activeRepoPath;
+
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const blastAbortRef = useRef<AbortController | null>(null);
+  const wiretapAbortRef = useRef<AbortController | null>(null);
+  const replayAbortRef = useRef<AbortController | null>(null);
+  const scanSeqRef = useRef(0);
+  const blastSeqRef = useRef(0);
+  const wiretapSeqRef = useRef(0);
+  const replaySeqRef = useRef(0);
+  const signalrReconnectTriggerRef = useRef<(() => void) | null>(null);
+  const hasMountedQueryEffectRef = useRef(false);
+
+  const isAbortError = (err: unknown): boolean =>
+    err instanceof DOMException && err.name === "AbortError";
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -114,13 +129,19 @@ export default function SpecterStudioPage() {
 
   const runScan = useCallback(async (targetPath: string) => {
     const trimmed = targetPath.trim() || "samples/SampleCommerceRepo";
+    scanAbortRef.current?.abort();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    const seq = ++scanSeqRef.current;
+
     setScanLoading(true);
     setScanError(null);
     setActiveRepoPath(trimmed);
     setRepoInput(trimmed);
 
     try {
-      const report = await scanRepository(trimmed);
+      const report = await scanRepository(trimmed, controller.signal);
+      if (seq !== scanSeqRef.current) return;
       setScanReport(report);
       setHealthOk(true);
       setHealthLabel("Daemon OK");
@@ -135,33 +156,46 @@ export default function SpecterStudioPage() {
         return prev;
       });
     } catch (err) {
+      if (isAbortError(err) || seq !== scanSeqRef.current) return;
       const message =
         err instanceof Error ? err.message : "Failed to scan repository";
       setScanError(message);
     } finally {
-      setScanLoading(false);
+      if (seq === scanSeqRef.current) {
+        setScanLoading(false);
+      }
     }
   }, []);
 
   const triggerBlastRadius = useCallback(
     async (nodeId: string, repoOverride?: string) => {
+      blastAbortRef.current?.abort();
+      const controller = new AbortController();
+      blastAbortRef.current = controller;
+      const seq = ++blastSeqRef.current;
+
       setSelectedNodeId(nodeId);
       setBlastLoading(true);
       setBlastError(null);
       try {
         const result = await fetchBlastRadius(
           nodeId,
-          repoOverride ?? activeRepoRef.current
+          repoOverride ?? activeRepoRef.current,
+          controller.signal
         );
+        if (seq !== blastSeqRef.current) return;
         setBlastReport(result);
       } catch (err) {
+        if (isAbortError(err) || seq !== blastSeqRef.current) return;
         const message =
           err instanceof Error
             ? err.message
             : "Failed to calculate blast radius";
         setBlastError(message);
       } finally {
-        setBlastLoading(false);
+        if (seq === blastSeqRef.current) {
+          setBlastLoading(false);
+        }
       }
     },
     []
@@ -189,24 +223,34 @@ export default function SpecterStudioPage() {
   );
 
   const loadWiretap = useCallback(async (q: string) => {
+    wiretapAbortRef.current?.abort();
+    const controller = new AbortController();
+    wiretapAbortRef.current = controller;
+    const seq = ++wiretapSeqRef.current;
+
     setWiretapLoading(true);
     try {
-      const list = await searchWiretap(q);
+      const list = await searchWiretap(q, controller.signal);
+      if (seq !== wiretapSeqRef.current) return;
       setCassettes(list);
       setSelectedCassetteId((prev) => {
         if (prev && list.some((c) => c.id === prev)) return prev;
         return list[0]?.id ?? null;
       });
-    } catch {
+    } catch (err) {
+      if (isAbortError(err)) return;
       // Keep prior list if transient error
     } finally {
-      setWiretapLoading(false);
+      if (seq === wiretapSeqRef.current) {
+        setWiretapLoading(false);
+      }
     }
   }, []);
 
   const handleRecordCassette = useCallback(
-    async (payload: RecordWiretapRequest) => {
+    async (payload: RecordWiretapRequest): Promise<boolean> => {
       setRecordLoading(true);
+      setRecordError(null);
       try {
         const created = await recordWiretap(payload);
         setCassettes((prev) => {
@@ -214,6 +258,12 @@ export default function SpecterStudioPage() {
           return [created, ...withoutDup];
         });
         setSelectedCassetteId(created.id);
+        return true;
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : "Failed to record cassette";
+        setRecordError(message);
+        return false;
       } finally {
         setRecordLoading(false);
       }
@@ -223,44 +273,71 @@ export default function SpecterStudioPage() {
 
   const handleRunReplay = useCallback(
     async (cassetteId: string, targetUrl?: string, samplesCount?: number) => {
+      replayAbortRef.current?.abort();
+      const controller = new AbortController();
+      replayAbortRef.current = controller;
+      const seq = ++replaySeqRef.current;
+
       setReplayLoading(true);
       setReplayError(null);
       try {
-        const comparison = await replayWiretap({
-          cassetteId,
-          targetUrl,
-          samplesCount,
-        });
+        const comparison = await replayWiretap(
+          {
+            cassetteId,
+            targetUrl,
+            samplesCount,
+          },
+          controller.signal
+        );
+        if (seq !== replaySeqRef.current) return;
         setReplayResult(comparison);
       } catch (err) {
+        if (isAbortError(err) || seq !== replaySeqRef.current) return;
         const message =
           err instanceof Error ? err.message : "Differential replay failed";
         setReplayError(message);
       } finally {
-        setReplayLoading(false);
+        if (seq === replaySeqRef.current) {
+          setReplayLoading(false);
+        }
       }
     },
     []
   );
 
-  // Initial mount: check health, auto-scan SampleCommerceRepo, load wiretap cassettes
+  // Initial mount: check health, auto-scan SampleCommerceRepo, load wiretap cassettes once
   useEffect(() => {
     void refreshHealth();
     void runScan("samples/SampleCommerceRepo");
     void loadWiretap("");
+
+    return () => {
+      scanAbortRef.current?.abort();
+      blastAbortRef.current?.abort();
+      wiretapAbortRef.current?.abort();
+      replayAbortRef.current?.abort();
+    };
   }, [refreshHealth, runScan, loadWiretap]);
 
-  // Debounced FTS5 Wiretap query
+  // Debounced FTS5 Wiretap query (skip duplicate initial mount fetch)
   useEffect(() => {
+    if (!hasMountedQueryEffectRef.current) {
+      hasMountedQueryEffectRef.current = true;
+      return;
+    }
+
     const timer = window.setTimeout(() => {
       void loadWiretap(wiretapQuery);
     }, 200);
     return () => window.clearTimeout(timer);
   }, [wiretapQuery, loadWiretap]);
 
-  // Live SignalR connection
+  // Live SignalR connection with initial retry backoff & StrictMode-safe cleanup
   useEffect(() => {
     let active = true;
+    let retryTimer: number | null = null;
+    let retryAttempt = 0;
+    const retryDelays = [1500, 3000, 6000, 12000, 20000];
     const hubUrl = `${getApiBaseUrl()}/hubs/specter`;
 
     const connection: HubConnection = new HubConnectionBuilder()
@@ -269,7 +346,7 @@ export default function SpecterStudioPage() {
       .configureLogging(LogLevel.Warning)
       .build();
 
-    connection.on("ScanCompleted", (payload: unknown) => {
+    const onScanCompleted = (payload: unknown) => {
       if (!active) return;
       const timeTag = new Date().toLocaleTimeString();
       setLastSignalrEvent(`ScanCompleted @ ${timeTag}`);
@@ -281,13 +358,22 @@ export default function SpecterStudioPage() {
       ) {
         const report = payload as ScanReportDto;
         setScanReport(report);
-        if (report.repoPath) {
-          setActiveRepoPath(report.repoPath);
-        }
+        setHealthOk(true);
+        setHealthLabel("Daemon OK");
+        setSelectedNodeId((prev) => {
+          if (!prev) return null;
+          const stillExists = report.nodes.some((n) => n.id === prev);
+          if (!stillExists) {
+            setBlastReport(null);
+            setBlastError(null);
+            return null;
+          }
+          return prev;
+        });
       }
-    });
+    };
 
-    connection.on("WiretapCaptured", (payload: unknown) => {
+    const onWiretapCaptured = (payload: unknown) => {
       if (!active) return;
       const timeTag = new Date().toLocaleTimeString();
       setLastSignalrEvent(`WiretapCaptured @ ${timeTag}`);
@@ -309,9 +395,9 @@ export default function SpecterStudioPage() {
       } else {
         void loadWiretap(wiretapQueryRef.current);
       }
-    });
+    };
 
-    connection.on("ReplayCompleted", (payload: unknown) => {
+    const onReplayCompleted = (payload: unknown) => {
       if (!active) return;
       const timeTag = new Date().toLocaleTimeString();
       setLastSignalrEvent(`ReplayCompleted @ ${timeTag}`);
@@ -323,39 +409,89 @@ export default function SpecterStudioPage() {
       ) {
         setReplayResult(payload as ReplayComparisonDto);
       }
-    });
+    };
+
+    connection.on("ScanCompleted", onScanCompleted);
+    connection.on("WiretapCaptured", onWiretapCaptured);
+    connection.on("ReplayCompleted", onReplayCompleted);
 
     connection.onreconnecting(() => {
       if (active) setSignalrStatus("reconnecting");
     });
 
     connection.onreconnected(() => {
-      if (active) setSignalrStatus("connected");
+      if (!active) return;
+      setSignalrStatus("connected");
+      void refreshHealth();
+      void loadWiretap(wiretapQueryRef.current);
     });
 
     connection.onclose(() => {
-      if (active) setSignalrStatus("disconnected");
+      if (active) {
+        setSignalrStatus("disconnected");
+        scheduleRetry();
+      }
     });
 
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
     const startConnection = async () => {
+      if (!active) return;
+      clearRetryTimer();
+      if (connection.state !== HubConnectionState.Disconnected) {
+        return;
+      }
       try {
         setSignalrStatus("connecting");
         await connection.start();
-        if (active && connection.state === HubConnectionState.Connected) {
+        if (
+          active &&
+          (connection.state as HubConnectionState) ===
+            HubConnectionState.Connected
+        ) {
+          retryAttempt = 0;
           setSignalrStatus("connected");
         }
       } catch {
-        if (active) setSignalrStatus("disconnected");
+        if (active) {
+          setSignalrStatus("disconnected");
+          scheduleRetry();
+        }
       }
+    };
+
+    function scheduleRetry() {
+      if (!active || retryTimer !== null) return;
+      const delay = retryDelays[Math.min(retryAttempt, retryDelays.length - 1)] ?? 20000;
+      retryAttempt++;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void startConnection();
+      }, delay);
+    }
+
+    signalrReconnectTriggerRef.current = () => {
+      retryAttempt = 0;
+      void startConnection();
     };
 
     void startConnection();
 
     return () => {
       active = false;
-      void connection.stop();
+      clearRetryTimer();
+      signalrReconnectTriggerRef.current = null;
+      connection.off("ScanCompleted", onScanCompleted);
+      connection.off("WiretapCaptured", onWiretapCaptured);
+      connection.off("ReplayCompleted", onReplayCompleted);
+      void connection.stop().catch(() => {});
     };
-  }, [loadWiretap]);
+  }, [loadWiretap, refreshHealth]);
 
   const issueBreakdown = useMemo(() => {
     const issues = scanReport?.issues ?? [];
@@ -481,15 +617,25 @@ export default function SpecterStudioPage() {
           {/* Live SignalR & Daemon Health Status */}
           <div className="flex flex-wrap items-center gap-2">
             {/* SignalR Indicator */}
-            <div
-              title={lastSignalrEvent ?? "SignalR hub /hubs/specter"}
+            <button
+              type="button"
+              onClick={() => {
+                if (signalrStatus === "disconnected") {
+                  signalrReconnectTriggerRef.current?.();
+                }
+              }}
+              title={
+                signalrStatus === "disconnected"
+                  ? "Click to reconnect SignalR hub /hubs/specter"
+                  : lastSignalrEvent ?? "SignalR hub /hubs/specter"
+              }
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium ${
                 signalrStatus === "connected"
                   ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
                   : signalrStatus === "reconnecting" ||
                     signalrStatus === "connecting"
                   ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
-                  : "border-slate-700 bg-[#101521] text-slate-400"
+                  : "border-slate-700 bg-[#101521] text-slate-400 hover:border-cyan-500/50 hover:text-slate-200"
               }`}
             >
               {signalrStatus === "connected" ? (
@@ -514,10 +660,10 @@ export default function SpecterStudioPage() {
               ) : (
                 <>
                   <WifiOff className="h-3.5 w-3.5" />
-                  <span>SignalR Offline</span>
+                  <span>SignalR Offline (Retry)</span>
                 </>
               )}
-            </div>
+            </button>
 
             {/* Daemon Health */}
             <button
@@ -589,7 +735,11 @@ export default function SpecterStudioPage() {
             <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[#1A2233]">
               <div
                 className={`h-full transition-all duration-300 ${riskBarClass}`}
-                style={{ width: `${Math.min(100, Math.max(2, riskScore))}%` }}
+                style={{
+                  width: `${
+                    riskScore === 0 ? 0 : Math.min(100, Math.max(2, riskScore))
+                  }%`,
+                }}
               />
             </div>
           </div>
@@ -796,6 +946,7 @@ export default function SpecterStudioPage() {
               replayLoading={replayLoading}
               replayError={replayError}
               recordLoading={recordLoading}
+              recordError={recordError}
               onSearchChange={setWiretapQuery}
               onRefresh={() => void loadWiretap(wiretapQuery)}
               onSelectCassette={setSelectedCassetteId}

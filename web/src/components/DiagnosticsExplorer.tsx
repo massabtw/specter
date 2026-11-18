@@ -143,31 +143,61 @@ export default function DiagnosticsExplorer({
       });
   }, [issues, searchText, selectedRule, selectedLayer, selectedSeverity]);
 
+  const nodeLookup = useMemo(() => {
+    const byId = new Map<string, string>();
+    const byLabel = new Map<string, string>();
+    const byPath = new Map<string, { id: string; lineNumber: number }[]>();
+    const entries: { id: string; labelLower: string }[] = [];
+
+    for (const n of nodes) {
+      const idLower = n.id.toLowerCase();
+      const labelLower = n.label.toLowerCase();
+      const normPath = n.filePath.replace(/\\/g, "/").toLowerCase();
+
+      if (!byId.has(idLower)) byId.set(idLower, n.id);
+      if (!byLabel.has(labelLower)) byLabel.set(labelLower, n.id);
+
+      let pathList = byPath.get(normPath);
+      if (!pathList) {
+        pathList = [];
+        byPath.set(normPath, pathList);
+      }
+      pathList.push({ id: n.id, lineNumber: n.lineNumber });
+      entries.push({ id: n.id, labelLower });
+    }
+
+    return { byId, byLabel, byPath, entries };
+  }, [nodes]);
+
   const findMatchingNodeId = (issue: DiagnosticIssue): string | null => {
     if (nodes.length === 0) return null;
     const symbol = issue.relatedSymbol?.trim().toLowerCase();
     if (symbol) {
-      const bySymbol = nodes.find(
-        (n) =>
-          n.id.toLowerCase() === symbol ||
-          n.label.toLowerCase() === symbol ||
-          n.label.toLowerCase().includes(symbol)
-      );
-      if (bySymbol) return bySymbol.id;
+      const exactId = nodeLookup.byId.get(symbol);
+      if (exactId) return exactId;
+
+      const exactLabel = nodeLookup.byLabel.get(symbol);
+      if (exactLabel) return exactLabel;
     }
 
     const issuePath = issue.filePath.replace(/\\/g, "/").toLowerCase();
-    const byLineAndPath = nodes.find(
-      (n) =>
-        n.filePath.replace(/\\/g, "/").toLowerCase() === issuePath &&
-        Math.abs(n.lineNumber - issue.lineNumber) <= 5
-    );
-    if (byLineAndPath) return byLineAndPath.id;
+    const pathCandidates = nodeLookup.byPath.get(issuePath);
+    if (pathCandidates && pathCandidates.length > 0) {
+      const nearLine = pathCandidates.find(
+        (c) => Math.abs(c.lineNumber - issue.lineNumber) <= 5
+      );
+      if (nearLine) return nearLine.id;
+      return pathCandidates[0]?.id ?? null;
+    }
 
-    const byPath = nodes.find(
-      (n) => n.filePath.replace(/\\/g, "/").toLowerCase() === issuePath
-    );
-    return byPath ? byPath.id : null;
+    if (symbol && symbol.length >= 3) {
+      const partial = nodeLookup.entries.find((e) =>
+        e.labelLower.includes(symbol)
+      );
+      if (partial) return partial.id;
+    }
+
+    return null;
   };
 
   const hasActiveFilter =

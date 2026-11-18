@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -34,10 +34,11 @@ interface WiretapDiffPanelProps {
   replayLoading: boolean;
   replayError: string | null;
   recordLoading: boolean;
+  recordError?: string | null;
   onSearchChange: (q: string) => void;
   onRefresh: () => void;
   onSelectCassette: (id: string) => void;
-  onRecordCassette: (payload: RecordWiretapRequest) => Promise<void>;
+  onRecordCassette: (payload: RecordWiretapRequest) => Promise<boolean | void>;
   onRunReplay: (
     cassetteId: string,
     targetUrl?: string,
@@ -113,6 +114,7 @@ export default function WiretapDiffPanel({
   replayLoading,
   replayError,
   recordLoading,
+  recordError,
   onSearchChange,
   onRefresh,
   onSelectCassette,
@@ -123,19 +125,30 @@ export default function WiretapDiffPanel({
     "response" | "request" | "headers"
   >("response");
   const [targetUrl, setTargetUrl] = useState("");
-  const [samplesCount, setSamplesCount] = useState<number>(8);
+  const [samplesInput, setSamplesInput] = useState<string>("8");
   const [copiedHash, setCopiedHash] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
 
   // Record modal/drawer state
   const [showRecordForm, setShowRecordForm] = useState(false);
   const [recMethod, setRecMethod] = useState("GET");
   const [recPath, setRecPath] = useState("/api/orders/1042");
-  const [recStatus, setRecStatus] = useState(200);
-  const [recDuration, setRecDuration] = useState(14.5);
+  const [recStatusInput, setRecStatusInput] = useState("200");
+  const [recDurationInput, setRecDurationInput] = useState("14.5");
+  const [recTargetUrl, setRecTargetUrl] = useState("");
   const [recRequestBody, setRecRequestBody] = useState("");
   const [recResponseBody, setRecResponseBody] = useState(
     '{\n  "id": 1042,\n  "totalCents": 12900,\n  "couponCode": "SPRING25"\n}'
   );
+  const [localRecordError, setLocalRecordError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   const selectedCassette = useMemo(
     () => cassettes.find((c) => c.id === selectedCassetteId) ?? cassettes[0] ?? null,
@@ -158,7 +171,13 @@ export default function WiretapDiffPanel({
     try {
       await navigator.clipboard.writeText(selectedCassette.merkleHash);
       setCopiedHash(true);
-      window.setTimeout(() => setCopiedHash(false), 1800);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedHash(false);
+        copiedTimerRef.current = null;
+      }, 1800);
     } catch {
       // Clipboard unavailable
     }
@@ -166,25 +185,52 @@ export default function WiretapDiffPanel({
 
   const handleRecordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onRecordCassette({
-      httpMethod: recMethod,
-      pathAndQuery: recPath,
-      statusCode: recStatus,
-      durationMs: recDuration,
-      requestHeadersJson: JSON.stringify({
-        "Content-Type": "application/json",
-        "X-Specter-Source": "web-studio",
-      }),
-      requestBody: recRequestBody,
-      responseBody: recResponseBody,
-    });
-    setShowRecordForm(false);
+    setLocalRecordError(null);
+    const parsedStatus = Number(recStatusInput);
+    const safeStatus =
+      Number.isFinite(parsedStatus) && parsedStatus >= 100 && parsedStatus <= 599
+        ? Math.trunc(parsedStatus)
+        : 200;
+    const parsedDuration = Number(recDurationInput);
+    const safeDuration =
+      Number.isFinite(parsedDuration) && parsedDuration >= 0
+        ? parsedDuration
+        : 15.0;
+
+    try {
+      const result = await onRecordCassette({
+        httpMethod: recMethod,
+        pathAndQuery: recPath,
+        statusCode: safeStatus,
+        durationMs: safeDuration,
+        requestHeadersJson: JSON.stringify({
+          "Content-Type": "application/json",
+          "X-Specter-Source": "web-studio",
+        }),
+        requestBody: recRequestBody,
+        responseBody: recResponseBody,
+        ...(recTargetUrl.trim().length > 0
+          ? { targetUrl: recTargetUrl.trim() }
+          : {}),
+      });
+      if (result !== false) {
+        setShowRecordForm(false);
+      }
+    } catch (err) {
+      setLocalRecordError(
+        err instanceof Error ? err.message : "Failed to record cassette"
+      );
+    }
   };
 
   const handleRunReplay = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCassette) return;
-    const clampedSamples = Math.max(1, Math.min(100, Number(samplesCount) || 5));
+    const parsedSamples = Number(samplesInput);
+    const clampedSamples = Number.isFinite(parsedSamples)
+      ? Math.max(1, Math.min(100, Math.trunc(parsedSamples)))
+      : 5;
+    setSamplesInput(String(clampedSamples));
     await onRunReplay(selectedCassette.id, targetUrl, clampedSamples);
   };
 
@@ -274,20 +320,24 @@ export default function WiretapDiffPanel({
                   <option value="GET">GET</option>
                   <option value="POST">POST</option>
                   <option value="PUT">PUT</option>
+                  <option value="PATCH">PATCH</option>
                   <option value="DELETE">DELETE</option>
                 </select>
                 <input
                   type="number"
-                  value={recStatus}
-                  onChange={(e) => setRecStatus(Number(e.target.value))}
+                  min={100}
+                  max={599}
+                  value={recStatusInput}
+                  onChange={(e) => setRecStatusInput(e.target.value)}
                   placeholder="Status"
                   className="rounded border border-[#1F293D] bg-[#101521] px-2 py-1 font-mono text-xs text-slate-200 outline-none"
                 />
                 <input
                   type="number"
+                  min={0}
                   step="0.1"
-                  value={recDuration}
-                  onChange={(e) => setRecDuration(Number(e.target.value))}
+                  value={recDurationInput}
+                  onChange={(e) => setRecDurationInput(e.target.value)}
                   placeholder="ms"
                   className="rounded border border-[#1F293D] bg-[#101521] px-2 py-1 font-mono text-xs text-slate-200 outline-none"
                 />
@@ -300,6 +350,18 @@ export default function WiretapDiffPanel({
                 required
                 className="w-full rounded border border-[#1F293D] bg-[#101521] px-2 py-1 font-mono text-xs text-slate-200 outline-none"
               />
+              <input
+                type="text"
+                value={recTargetUrl}
+                onChange={(e) => setRecTargetUrl(e.target.value)}
+                placeholder="Optional proxy targetUrl (https://... or mock://...)"
+                className="w-full rounded border border-[#1F293D] bg-[#101521] px-2 py-1 font-mono text-xs text-slate-200 placeholder-slate-500 outline-none"
+              />
+              {(localRecordError || recordError) && (
+                <div className="rounded border border-rose-500/40 bg-rose-950/30 px-2.5 py-1.5 text-[11px] text-rose-200">
+                  {localRecordError ?? recordError}
+                </div>
+              )}
               <textarea
                 rows={2}
                 value={recRequestBody}
@@ -505,8 +567,8 @@ export default function WiretapDiffPanel({
                     type="number"
                     min={1}
                     max={100}
-                    value={samplesCount}
-                    onChange={(e) => setSamplesCount(Number(e.target.value))}
+                    value={samplesInput}
+                    onChange={(e) => setSamplesInput(e.target.value)}
                     className="mt-1 w-full rounded-lg border border-[#1F293D] bg-[#101521] px-3 py-2 font-mono text-xs text-slate-100 outline-none transition focus:border-cyan-500/70"
                   />
                 </div>
@@ -666,8 +728,8 @@ export default function WiretapDiffPanel({
                       </div>
                       <div className="rounded-lg border border-emerald-500/25 bg-emerald-950/10 p-3">
                         <div className="mb-1.5 flex items-center justify-between font-mono text-[11px] font-semibold text-emerald-300">
-                          <span>CANDIDATE RESPONSE</span>
-                          <span>MERKLE PARITY MATCH</span>
+                          <span>CANDIDATE VERIFICATION</span>
+                          <span>MERKLE PARITY MATCH (VOLATILE KEYS NORMALIZED)</span>
                         </div>
                         <pre className="max-h-48 overflow-auto font-mono text-xs text-emerald-200/90">
                           {tryPrettyJson(selectedCassette.responseBody)}

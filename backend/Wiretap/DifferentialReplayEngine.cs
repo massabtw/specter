@@ -13,7 +13,7 @@ namespace Specter.Daemon.Wiretap;
 /// </summary>
 public sealed class DifferentialReplayEngine
 {
-    private static readonly HttpClient SharedHttpClient = new()
+    private static readonly HttpClient SharedHttpClient = new(TargetUriValidator.CreateSafeSocketsHandler(allowLoopback: false))
     {
         Timeout = TimeSpan.FromSeconds(15)
     };
@@ -41,9 +41,26 @@ public sealed class DifferentialReplayEngine
         double alpha = 0.05)
     {
         if (baselineSamples is null || candidateSamples is null ||
-            baselineSamples.Count < 2 || candidateSamples.Count < 2)
+            baselineSamples.Count < 2 || candidateSamples.Count < 2 ||
+            !double.IsFinite(alpha) || alpha <= 0.0 || alpha >= 1.0)
         {
             return (0.0, 1.0, false);
+        }
+
+        for (var i = 0; i < baselineSamples.Count; i++)
+        {
+            if (!double.IsFinite(baselineSamples[i]))
+            {
+                return (0.0, 1.0, false);
+            }
+        }
+
+        for (var i = 0; i < candidateSamples.Count; i++)
+        {
+            if (!double.IsFinite(candidateSamples[i]))
+            {
+                return (0.0, 1.0, false);
+            }
         }
 
         var n1 = baselineSamples.Count;
@@ -52,16 +69,16 @@ public sealed class DifferentialReplayEngine
         var mean1 = ComputeMean(baselineSamples);
         var mean2 = ComputeMean(candidateSamples);
 
-        var var1 = ComputeSampleVariance(baselineSamples, mean1);
-        var var2 = ComputeSampleVariance(candidateSamples, mean2);
+        var var1 = Math.Max(0.0, ComputeSampleVariance(baselineSamples, mean1));
+        var var2 = Math.Max(0.0, ComputeSampleVariance(candidateSamples, mean2));
 
         var se1 = var1 / n1;
         var se2 = var2 / n2;
         var seSum = se1 + se2;
 
-        if (seSum <= 1e-18)
+        if (seSum <= 0.0 || !double.IsFinite(seSum))
         {
-            if (Math.Abs(mean2 - mean1) <= 1e-12)
+            if (mean2 == mean1)
             {
                 return (0.0, 1.0, false);
             }
@@ -72,12 +89,24 @@ public sealed class DifferentialReplayEngine
 
         var se = Math.Sqrt(seSum);
         var tStat = (mean2 - mean1) / se;
+        if (!double.IsFinite(tStat))
+        {
+            return (0.0, 1.0, false);
+        }
 
         var denom = ((se1 * se1) / (n1 - 1)) + ((se2 * se2) / (n2 - 1));
-        var df = denom > 1e-24 ? (seSum * seSum) / denom : (n1 + n2 - 2);
-        df = Math.Max(1.0, df);
+        var df = denom > 0.0 && double.IsFinite(denom) ? (seSum * seSum) / denom : (n1 + n2 - 2);
+        if (!double.IsFinite(df) || df < 1.0)
+        {
+            df = Math.Max(1.0, n1 + n2 - 2);
+        }
 
         var pValue = TwoTailedStudentTPValue(Math.Abs(tStat), df);
+        if (!double.IsFinite(pValue))
+        {
+            pValue = 1.0;
+        }
+
         var isRegression = mean2 > mean1 && pValue < alpha;
 
         return (tStat, pValue, isRegression);
@@ -88,19 +117,33 @@ public sealed class DifferentialReplayEngine
     /// (or self-simulates for mock:// or relative /api/v1/wiretap/echo targets) and computes
     /// structural payload diffs and Welch latency regression metrics.
     /// </summary>
-    public async Task<ReplayComparisonDto> ReplayAsync(
+    public Task<ReplayComparisonDto> ReplayAsync(
         WiretapCassetteDto cassette,
         string targetUrl,
         int samplesCount = 5,
         HttpClient? httpClient = null,
         CancellationToken ct = default)
+        => ReplayAsync(cassette, targetUrl, samplesCount, httpClient, new ReplayOptions(AllowLoopbackTarget: false), ct);
+
+    /// <summary>
+    /// Replays a cassette with explicit <see cref="ReplayOptions"/> controlling loopback target eligibility.
+    /// </summary>
+    public async Task<ReplayComparisonDto> ReplayAsync(
+        WiretapCassetteDto cassette,
+        string targetUrl,
+        int samplesCount,
+        HttpClient? httpClient,
+        ReplayOptions options,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(cassette);
+        ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(targetUrl))
         {
             throw new ArgumentException("Target URL cannot be empty.", nameof(targetUrl));
         }
 
+        var safeBaselineMs = double.IsFinite(cassette.DurationMs) ? Math.Max(0.0, cassette.DurationMs) : 0.0;
         var count = Math.Clamp(samplesCount, 1, 100);
         var latenciesMs = new List<double>(count);
         var lastResponseBody = string.Empty;
@@ -112,7 +155,7 @@ public sealed class DifferentialReplayEngine
             for (var i = 0; i < count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var (elapsedMs, body) = await SimulateReplayAsync(cassette, targetUrl, i, ct).ConfigureAwait(false);
+                var (elapsedMs, body) = await SimulateReplayAsync(cassette, safeBaselineMs, targetUrl, i, ct).ConfigureAwait(false);
                 latenciesMs.Add(elapsedMs);
                 lastResponseBody = body;
             }
@@ -120,16 +163,23 @@ public sealed class DifferentialReplayEngine
         else
         {
             var client = httpClient ?? SharedHttpClient;
-            var requestUri = BuildTargetUri(targetUrl, cassette.PathAndQuery, client.BaseAddress);
+            var requestUri = BuildTargetUri(targetUrl, cassette.PathAndQuery, client.BaseAddress, options.AllowLoopbackTarget);
 
             for (var i = 0; i < count; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 using var request = BuildHttpRequest(cassette, requestUri);
                 var sw = Stopwatch.StartNew();
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct)
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
                     .ConfigureAwait(false);
-                lastResponseBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if ((int)response.StatusCode is >= 300 and <= 399 && response.Headers.Location is not null)
+                {
+                    throw new InvalidOperationException("HTTP redirects are disallowed during differential replay.");
+                }
+                lastResponseBody = await TargetUriValidator.ReadBoundedStringAsync(
+                    response.Content,
+                    TargetUriValidator.DefaultMaxResponseBytes,
+                    ct).ConfigureAwait(false);
                 sw.Stop();
 
                 latenciesMs.Add(sw.Elapsed.TotalMilliseconds);
@@ -138,7 +188,7 @@ public sealed class DifferentialReplayEngine
 
         var candidateMeanMs = ComputeMean(latenciesMs);
         var candidateP95Ms = ComputePercentile(latenciesMs, 0.95);
-        var baselineSamples = SynthesizeBaselineSamples(cassette.DurationMs);
+        var baselineSamples = SynthesizeBaselineSamples(safeBaselineMs);
         var (tStat, pValue, isRegression) = ComputeWelchTTest(baselineSamples, latenciesMs);
 
         var diffs = StructuralJsonDiffer.DiffJson(cassette.ResponseBody, lastResponseBody);
@@ -147,7 +197,7 @@ public sealed class DifferentialReplayEngine
             CassetteId: cassette.Id,
             TargetUrl: targetUrl,
             SamplesCount: count,
-            BaselineMs: Math.Round(cassette.DurationMs, 3),
+            BaselineMs: Math.Round(safeBaselineMs, 3),
             CandidateMeanMs: Math.Round(candidateMeanMs, 3),
             CandidateP95Ms: Math.Round(candidateP95Ms, 3),
             WelchTStatistic: Math.Round(tStat, 4),
@@ -170,6 +220,7 @@ public sealed class DifferentialReplayEngine
 
     private static async Task<(double ElapsedMs, string Body)> SimulateReplayAsync(
         WiretapCassetteDto cassette,
+        double safeBaselineMs,
         string targetUrl,
         int sampleIndex,
         CancellationToken ct)
@@ -186,7 +237,7 @@ public sealed class DifferentialReplayEngine
         double[] jitterFactors = [-0.035, -0.015, 0.0, 0.018, 0.032];
         var jitter = jitterFactors[sampleIndex % jitterFactors.Length];
 
-        var baseLatency = Math.Max(1.0, cassette.DurationMs);
+        var baseLatency = Math.Max(1.0, safeBaselineMs);
         var simulatedLatency = isSlow
             ? Math.Max(40.0, baseLatency * 3.0 + 18.0) * (1.0 + jitter)
             : baseLatency * (1.0 + jitter);
@@ -232,25 +283,27 @@ public sealed class DifferentialReplayEngine
         return baselineBody + " [drift]";
     }
 
-    private static Uri BuildTargetUri(string targetUrl, string cassettePathAndQuery, Uri? clientBaseAddress)
+    private static Uri BuildTargetUri(string targetUrl, string cassettePathAndQuery, Uri? clientBaseAddress, bool allowLoopback)
     {
+        if (TargetUriValidator.ContainsControlChars(targetUrl))
+        {
+            throw new ArgumentException("Target URL contains invalid control characters.", nameof(targetUrl));
+        }
+
         if (Uri.TryCreate(targetUrl, UriKind.Absolute, out var absolute))
         {
-            if (string.IsNullOrEmpty(absolute.AbsolutePath) || absolute.AbsolutePath == "/")
-            {
-                var relPath = cassettePathAndQuery.StartsWith('/')
-                    ? cassettePathAndQuery
-                    : "/" + cassettePathAndQuery;
-                return new Uri(absolute, relPath);
-            }
-
-            return absolute;
+            return TargetUriValidator.CombineTargetUri(absolute, cassettePathAndQuery, allowLoopback);
         }
 
         if (clientBaseAddress is not null)
         {
-            var rel = targetUrl.StartsWith('/') ? targetUrl : "/" + targetUrl;
-            return new Uri(clientBaseAddress, rel);
+            var rel = "/" + targetUrl.Trim().TrimStart('/');
+            var combined = new Uri(clientBaseAddress, rel);
+            if (Uri.Compare(combined, clientBaseAddress, UriComponents.SchemeAndServer, UriFormat.SafeUnescaped, StringComparison.OrdinalIgnoreCase) != 0)
+            {
+                throw new ArgumentException("Relative targetUrl attempted to alter base address.", nameof(targetUrl));
+            }
+            return TargetUriValidator.ValidateParsedHttpUri(combined, allowLoopback: true);
         }
 
         throw new ArgumentException($"Target URL '{targetUrl}' must be an absolute HTTP(S) URI, mock://, or relative echo path.", nameof(targetUrl));
@@ -258,7 +311,7 @@ public sealed class DifferentialReplayEngine
 
     private static HttpRequestMessage BuildHttpRequest(WiretapCassetteDto cassette, Uri targetUri)
     {
-        var method = new HttpMethod(string.IsNullOrWhiteSpace(cassette.HttpMethod) ? "GET" : cassette.HttpMethod);
+        var method = TargetUriValidator.ValidateAndParseHttpMethod(cassette.HttpMethod);
         var request = new HttpRequestMessage(method, targetUri);
 
         string? contentType = null;
@@ -276,8 +329,9 @@ public sealed class DifferentialReplayEngine
                             ? prop.Value.GetString() ?? string.Empty
                             : prop.Value.GetRawText();
 
-                        if (string.Equals(prop.Name, "Host", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(prop.Name, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                        if (TargetUriValidator.IsHopByHopOrManagedHeader(prop.Name) ||
+                            !TargetUriValidator.IsValidRfc9110Token(prop.Name) ||
+                            !TargetUriValidator.IsValidHeaderValue(val))
                         {
                             continue;
                         }
@@ -389,8 +443,78 @@ public sealed class DifferentialReplayEngine
             return 0.0;
         }
 
+        if (df > 1e8)
+        {
+            return Math.Clamp(Erfc(absT / Math.Sqrt(2.0)), 0.0, 1.0);
+        }
+
         var x = df / (df + absT * absT);
         return Math.Clamp(RegularizedIncompleteBeta(df * 0.5, 0.5, x), 0.0, 1.0);
+    }
+
+    private static double Erfc(double x)
+    {
+        if (x < 0.0)
+        {
+            return 2.0 - Erfc(-x);
+        }
+
+        if (x == 0.0)
+        {
+            return 1.0;
+        }
+
+        if (x > 27.0)
+        {
+            return 0.0;
+        }
+
+        var x2 = x * x;
+        if (x < 1.5)
+        {
+            // Power series for erf(x): 2/sqrt(pi) * sum_{n=0} (-1)^n x^(2n+1) / (n! (2n+1))
+            var term = x;
+            var sum = term;
+            for (var n = 1; n <= 40; n++)
+            {
+                term *= -x2 / n;
+                var delta = term / (2 * n + 1);
+                sum += delta;
+                if (Math.Abs(delta) < 1e-16 * Math.Abs(sum))
+                {
+                    break;
+                }
+            }
+            var erf = (2.0 / Math.Sqrt(Math.PI)) * sum;
+            return Math.Clamp(1.0 - erf, 0.0, 1.0);
+        }
+
+        // Continued fraction for Q(0.5, x^2) = erfc(x)
+        const double a = 0.5;
+        const double fpMin = 1.0e-300;
+        var b = x2 + 1.0 - a;
+        var c = 1.0 / fpMin;
+        var d = 1.0 / b;
+        var h = d;
+        for (var i = 1; i <= 200; i++)
+        {
+            var an = -i * (i - a);
+            b += 2.0;
+            d = an * d + b;
+            if (Math.Abs(d) < fpMin) d = fpMin;
+            c = b + an / c;
+            if (Math.Abs(c) < fpMin) c = fpMin;
+            d = 1.0 / d;
+            var del = d * c;
+            h *= del;
+            if (Math.Abs(del - 1.0) < 3.0e-15)
+            {
+                break;
+            }
+        }
+
+        var logPrefactor = -x2 + a * Math.Log(x2) - LogGamma(a);
+        return Math.Clamp(Math.Exp(logPrefactor) * h, 0.0, 1.0);
     }
 
     private static double RegularizedIncompleteBeta(double a, double b, double x)
@@ -418,7 +542,7 @@ public sealed class DifferentialReplayEngine
 
     private static double BetaContinuedFraction(double a, double b, double x)
     {
-        const int maxIterations = 200;
+        const int maxIterations = 500;
         const double eps = 3.0e-14;
         const double fpMin = 1.0e-300;
 
