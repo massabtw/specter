@@ -1,0 +1,28 @@
+# .NET build artifacts
+bin/
+obj/
+out/
+nupkg/
+*.user
+*.suo
+.vs/
+
+# Node / Next.js
+node_modules/
+.next/
+dist/
+.turbo/
+
+# SQLite databases & WAL files
+*.db
+*.db-wal
+*.db-shm
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
