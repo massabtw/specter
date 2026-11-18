@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Specter.Tests</RootNamespace>
+    <AssemblyName>Specter.Tests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="8.0.13" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="8.0.13" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Specter.Contracts\Specter.Contracts.csproj" />
+    <ProjectReference Include="..\..\src\Specter.SqlParser\Specter.SqlParser.csproj" />
+    <ProjectReference Include="..\..\src\Specter.RoslynEngine\Specter.RoslynEngine.csproj" />
+    <ProjectReference Include="..\..\src\Specter.TsEngine\Specter.TsEngine.csproj" />
+    <ProjectReference Include="..\..\src\Specter.GraphEngine\Specter.GraphEngine.csproj" />
+    <ProjectReference Include="..\..\src\Specter.Wiretap\Specter.Wiretap.csproj" />
+    <ProjectReference Include="..\..\src\Specter.Daemon\Specter.Daemon.csproj" />
+    <ProjectReference Include="..\..\src\Specter.Cli\Specter.Cli.csproj" />
+  </ItemGroup>
+
+</Project>

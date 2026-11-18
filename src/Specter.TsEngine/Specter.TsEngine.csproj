@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Specter.TsEngine</RootNamespace>
+    <AssemblyName>Specter.TsEngine</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Specter.Contracts\Specter.Contracts.csproj" />
+    <ProjectReference Include="..\Specter.RoslynEngine\Specter.RoslynEngine.csproj" />
+  </ItemGroup>
+
+</Project>

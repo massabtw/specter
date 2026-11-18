@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Specter.GraphEngine</RootNamespace>
+    <AssemblyName>Specter.GraphEngine</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Specter.Contracts\Specter.Contracts.csproj" />
+    <ProjectReference Include="..\Specter.SqlParser\Specter.SqlParser.csproj" />
+    <ProjectReference Include="..\Specter.RoslynEngine\Specter.RoslynEngine.csproj" />
+    <ProjectReference Include="..\Specter.TsEngine\Specter.TsEngine.csproj" />
+  </ItemGroup>
+
+</Project>
