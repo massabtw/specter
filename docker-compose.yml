@@ -1,0 +1,35 @@
+services:
+  daemon:
+    image: mcr.microsoft.com/dotnet/sdk:8.0
+    container_name: specter-daemon
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    ports:
+      - "4400:4400"
+    environment:
+      - ASPNETCORE_URLS=http://0.0.0.0:4400
+      - DOTNET_ENVIRONMENT=Production
+    command: ["dotnet", "run", "--project", "backend/Specter.Daemon.csproj"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:4400/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_SPECTER_API_URL: http://localhost:4400
+    container_name: specter-web
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_SPECTER_API_URL=http://localhost:4400
+      - SPECTER_INTERNAL_API_URL=http://daemon:4400
+    depends_on:
+      daemon:
+        condition: service_healthy
